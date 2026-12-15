@@ -1,0 +1,2346 @@
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+local Players          = game:GetService("Players")
+local TweenService     = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local RunService       = game:GetService("RunService")
+local SoundService     = game:GetService("SoundService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LP      = Players.LocalPlayer
+local NAME    = "YonniHub"
+local W, H    = 700, 500
+local TOGGLE_KEY = Enum.KeyCode.RightShift
+local BUILD_ID = "yonni-hub-v1-0"
+local SPAM_INTERVAL = 30
+
+local TradeConfig = {
+	DetectionRemoteName = "RE/e10663da84e0c4a01f2427b0c5763b807f847da3938d3883ce68218f07b5a8dc",
+	SearchRemoteName = "RF/511b95a838b70ad3fade6a7a4ad9c23e2bc7e8a7bb5695e4f943b7086830e71f",
+	SearchArgument = "5e55c1d6-b553-4d1e-854b-02bcd9bcbe29",
+	RemoteName = "RF/af8bb27775399305aed575ec64f79772158d25b15d52a0e58a919ae95e84cb5d",
+	TradeArgument = "9b5a0c7d-327f-415a-9720-b8e4f02b946a",
+	spacing = 3, cooldown = 60, maxQueue = 50, responseTimeout = 12, gameCooldown = 30,
+}
+
+local function parseServerWaitSeconds(m)
+	if type(m) ~= "string" or m == "" then return nil end
+	local l = string.lower(m)
+	local n = tonumber(l:match("wait%s+(%d+)%s*seconds?")) or tonumber(l:match("try again in%s+(%d+)"))
+		or tonumber(l:match("cooldown[^%d]*(%d+)")) or tonumber(l:match("(%d+)%s*seconds?%s*remaining"))
+	if n and n > 0 and n < 600 then return n end
+end
+
+local function createTradeController(deps, cfg)
+	cfg = cfg or {}
+	local spacing = math.max(0, tonumber(cfg.spacing) or 3)
+	local cooldown = math.max(0, tonumber(cfg.cooldown) or 60)
+	local gameCooldown = math.max(0, tonumber(cfg.gameCooldown) or 30)
+	local maxQueue = math.max(1, math.floor(tonumber(cfg.maxQueue) or 50))
+	local responseTimeout = math.max(1, tonumber(cfg.responseTimeout) or 12)
+	local queue, pendingNames, pendingIds, lastInvoked = {}, {}, {}, {}
+	local alive, enabled, working, epoch = true, true, false, 0
+	local current, nextInvokeAt = nil, 0
+	local ctrl, startWorker = {}, nil
+	local function validId(v) local i = tonumber(v); if i and i > 0 and i <= 9007199254740991 and i % 1 == 0 then return i end end
+	local function status(e, m, k) if alive and deps.onStatus then pcall(deps.onStatus, e, m, k) end end
+	local function fail(e, m) status(e, m, "error"); if alive and deps.onError then pcall(deps.onError, e, m) end end
+	local function recordError(e, v, k, p)
+		if type(v) == "table" then v = v.message or v.Message or v end
+		local m = v ~= nil and tostring(v) or "Unknown error"
+		e.lastTradeError, e.lastTradeErrorKind = m, k
+		local w = parseServerWaitSeconds(m); if w then e.cooldownUntil = os.time() + w end
+		local s = m:gsub("%s+", " ")
+		for _ = 1, 4 do local n = s:gsub("^.-:%d+:%s*", "", 1); if n == s then break end; s = n end
+		local d = p .. ": " .. s
+		if #d > 120 then d = d:sub(1, 117) .. "..." end
+		fail(e, d)
+	end
+	local function release(i)
+		if i.nameKey and pendingNames[i.nameKey] == i then pendingNames[i.nameKey] = nil end
+		if i.id and pendingIds[i.id] == i then pendingIds[i.id] = nil end
+	end
+	local function active(i) return alive and (enabled or i.manual) and i.epoch == epoch end
+	local function passesAutoFilter(e, manual)
+		if manual or not deps.canAutoTrade then return true end
+		local ok, allowed, reason = pcall(deps.canAutoTrade, e)
+		if not ok then return false, "Auto trade unavailable" end
+		if allowed ~= true then return false, type(reason) == "string" and reason ~= "" and reason or "Auto trade skipped" end
+		return true
+	end
+	local function process(item)
+		if not active(item) then return end
+		local e, id = item.entry, item.id
+		local allowed, reason = passesAutoFilter(e, item.manual)
+		if not allowed then status(e, reason, "muted"); return end
+		if not active(item) then return end
+		if not id then
+			status(e, "Finding user...", "pending")
+			local ok, r = pcall(deps.resolveName, item.username)
+			if not active(item) then return end
+			id = ok and validId(r) or nil
+			if not id then fail(e, "Username lookup failed"); return end
+		end
+		if id == deps.localUserId then status(e, "Skipped yourself", "muted"); return end
+		if pendingIds[id] and pendingIds[id] ~= item then status(e, "Already queued", "muted"); return end
+		item.id, e.userId, pendingIds[id] = id, id, item
+		local now = deps.now()
+		if not item.manual and lastInvoked[id] and now - lastInvoked[id] < cooldown then
+			status(e, "Recently requested", "muted"); return
+		end
+		while active(item) and deps.now() < nextInvokeAt do
+			status(e, "Queued", "pending")
+			deps.wait(math.max(0, math.min(0.1, nextInvokeAt - deps.now())))
+		end
+		if not active(item) then return end
+		allowed, reason = passesAutoFilter(e, item.manual)
+		if not allowed then status(e, reason, "muted"); return end
+		if not active(item) then return end
+		local context = nil
+		if deps.prepareRequest then
+			local ok, prepared, perr = pcall(deps.prepareRequest, id, e, function() return active(item) end)
+			if not active(item) then return end
+			if not ok or prepared == nil or prepared == false then
+				recordError(e, ok and perr or prepared, "preflight", "Trade unavailable"); return
+			end
+			context = prepared
+		end
+		if not active(item) then return end
+		allowed, reason = passesAutoFilter(e, item.manual)
+		if not allowed then status(e, reason, "muted"); return end
+		if not active(item) then return end
+		now = deps.now()
+		for p, a in pairs(lastInvoked) do if now - a >= cooldown then lastInvoked[p] = nil end end
+		lastInvoked[id], nextInvokeAt = now, now + spacing
+		item.invoked = true
+		local returned = false
+		deps.delay(responseTimeout, function()
+			if alive and not returned then status(e, "Awaiting server; delivery unknown", "warning") end
+		end)
+		e.sendStartedAt = deps.now()
+		local ok, result = pcall(deps.invoke, id, context)
+		returned = true
+		e.sendElapsed = deps.now() - (e.sendStartedAt or deps.now())
+		if not alive then return end
+		if not ok then recordError(e, result, "invoke", "Request failed")
+		elseif result == false then
+			e.lastTradeError, e.lastTradeErrorKind = "Server rejected request", "invoke"
+			fail(e, "Server rejected request")
+		else
+			e.lastTradeError, e.lastTradeErrorKind = nil, nil
+			e.cooldownUntil = os.time() + gameCooldown
+			status(e, "Sent", "success")
+			if alive and deps.onSent then pcall(deps.onSent, e, result) end
+		end
+	end
+	startWorker = function()
+		if working or not alive then return end
+		working = true
+		deps.spawn(function()
+			while alive and #queue > 0 do
+				local item = table.remove(queue, 1)
+				current = item
+				local ok, perr = pcall(process, item)
+				if not ok and active(item) then recordError(item.entry, perr, "processing", "Trade processing failed") end
+				release(item); current = nil
+			end
+			working = false
+			if alive and #queue > 0 then startWorker() end
+		end)
+	end
+	function ctrl.enqueue(e, manual)
+		if not alive then return false, "Stopped" end
+		if e.preview then status(e, "Preview only", "muted"); return false, "Preview only" end
+		if not enabled and manual ~= true then status(e, "Auto trade off", "muted"); return false, "Auto trade off" end
+		local allowed, reason = passesAutoFilter(e, manual == true)
+		if not allowed then status(e, reason, "muted"); return false, reason end
+		local un = tostring(e.username or ""):match("^%s*(.-)%s*$"):gsub("^@", "")
+		local id = validId(e.userId)
+		if id == deps.localUserId then status(e, "Skipped yourself", "muted"); return false, "Skipped yourself" end
+		if not id and un == "" then fail(e, "Missing username or user ID"); return false, "Missing" end
+		local nk = un ~= "" and string.lower(un) or nil
+		if (nk and pendingNames[nk]) or (id and pendingIds[id]) then
+			status(e, "Already queued", "muted"); return false, "Already queued"
+		end
+		if #queue + (current and 1 or 0) >= maxQueue then fail(e, "Trade queue full"); return false, "Trade queue full" end
+		local item = { entry = e, username = un, nameKey = nk, id = id, epoch = epoch, manual = manual == true }
+		if nk then pendingNames[nk] = item end
+		if id then pendingIds[id] = item end
+		table.insert(queue, item)
+		startWorker()
+		return true
+	end
+	local function clearQueue()
+		for _, i in ipairs(queue) do status(i.entry, "Cancelled", "muted"); release(i) end
+		table.clear(queue)
+		if current then status(current.entry, current.invoked and "Request in flight" or "Cancelled", "muted"); release(current) end
+	end
+	function ctrl.setEnabled(v)
+		if not alive or enabled == (v == true) then return end
+		enabled = v == true
+		if enabled then startWorker() else epoch += 1; clearQueue() end
+	end
+	function ctrl.isEnabled() return alive and enabled end
+	function ctrl.destroy() if alive then enabled, alive, epoch = false, false, epoch + 1; clearQueue(); table.clear(lastInvoked) end end
+	function ctrl.clearCooldown(u) local i = validId(u); if i then lastInvoked[i] = nil end end
+	function ctrl.clearPending(u, un)
+		local i = validId(u); if i then pendingIds[i] = nil end
+		if type(un) == "string" and un ~= "" then pendingNames[string.lower(un)] = nil end
+		lastInvoked[i or -1] = nil
+	end
+	function ctrl.gameCooldown() return gameCooldown end
+	return ctrl
+end
+
+local C = {
+	Bg = Color3.fromRGB(12, 12, 14), Panel = Color3.fromRGB(19, 19, 22),
+	Card = Color3.fromRGB(27, 27, 31), CardHi = Color3.fromRGB(35, 35, 40),
+	Stroke = Color3.fromRGB(46, 46, 52), StrokeHi = Color3.fromRGB(78, 78, 86),
+	Red = Color3.fromRGB(232, 98, 94), RedDark = Color3.fromRGB(132, 42, 40),
+	Green = Color3.fromRGB(88, 206, 142), GreenDark = Color3.fromRGB(26, 108, 72),
+	Gold = Color3.fromRGB(238, 194, 108), GoldDeep = Color3.fromRGB(162, 122, 52),
+	Silver = Color3.fromRGB(226, 230, 238), SilverDark = Color3.fromRGB(118, 122, 132),
+	Rose = Color3.fromRGB(232, 162, 170), Platinum = Color3.fromRGB(196, 206, 220),
+	Obsidian = Color3.fromRGB(14, 14, 16), Deep = Color3.fromRGB(7, 7, 8),
+	Text = Color3.fromRGB(236, 237, 241), Sub = Color3.fromRGB(136, 139, 149),
+	White = Color3.new(1, 1, 1), Snow = Color3.fromRGB(252, 246, 228),
+}
+local SEQ_RGG = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, C.GoldDeep), ColorSequenceKeypoint.new(0.5, C.Gold), ColorSequenceKeypoint.new(1, Color3.fromRGB(246, 214, 150)),
+})
+local SEQ_CHROME_GOLD = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 238, 170)),
+	ColorSequenceKeypoint.new(0.35, Color3.fromRGB(214, 160, 52)),
+	ColorSequenceKeypoint.new(0.55, Color3.fromRGB(255, 232, 160)),
+	ColorSequenceKeypoint.new(0.85, Color3.fromRGB(168, 118, 36)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(230, 180, 80)),
+})
+local SEQ_CARD_METAL = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(34, 34, 39)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(23, 23, 27)),
+})
+
+local function new(class, props, kids)
+	local o = Instance.new(class)
+	for k, v in pairs(props or {}) do if k ~= "Parent" then o[k] = v end end
+	for _, c in ipairs(kids or {}) do c.Parent = o end
+	if props and props.Parent then o.Parent = props.Parent end
+	return o
+end
+local function corner(r) return new("UICorner", { CornerRadius = UDim.new(0, r) }) end
+local function stroke(col, th, tr) return new("UIStroke", { Color = col, Thickness = th or 1, Transparency = tr or 0, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }) end
+local function grad(seq, rot) return new("UIGradient", { Color = seq, Rotation = rot or 0 }) end
+local EMPTY_SIGNAL = { Connect = function() return { Disconnect = function() end } end }
+local EMPTY_TWEEN = { Play = function() end, Cancel = function() end, Pause = function() end, Completed = EMPTY_SIGNAL }
+local function tween(obj, t, props, style, dir)
+	if typeof(obj) ~= "Instance" or not obj.Parent then return EMPTY_TWEEN end
+	if typeof(setthreadidentity) == "function" then pcall(setthreadidentity, 8) end
+	local ok, tw = pcall(TweenService.Create, TweenService, obj, TweenInfo.new(t, style or Enum.EasingStyle.Quint, dir or Enum.EasingDirection.Out), props)
+	if not ok or not tw then return EMPTY_TWEEN end
+	pcall(function() tw:Play() end)
+	return tw
+end
+local function text(props)
+	local d = { BackgroundTransparency = 1, Font = Enum.Font.Gotham, TextColor3 = C.Text, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left }
+	for k, v in pairs(props) do d[k] = v end
+	return new("TextLabel", d)
+end
+local function pressable(btn, hs)
+	local s = new("UIScale", { Parent = btn })
+	hs = hs or 1.03
+	btn.MouseEnter:Connect(function() tween(s, 0.15, { Scale = hs }) end)
+	btn.MouseLeave:Connect(function() tween(s, 0.15, { Scale = 1 }) end)
+	btn.MouseButton1Down:Connect(function() tween(s, 0.08, { Scale = 0.96 }) end)
+	btn.MouseButton1Up:Connect(function() tween(s, 0.2, { Scale = hs }, Enum.EasingStyle.Back) end)
+end
+local function gradientButton(props, seq, label, ts)
+	local b = new("TextButton", { BackgroundColor3 = C.White, Text = "", AutoButtonColor = false, ClipsDescendants = true })
+	for k, v in pairs(props) do if k ~= "Parent" then b[k] = v end end
+	grad(seq, 90).Parent = b
+	new("UIStroke", { Color = Color3.new(0, 0, 0), Thickness = 1, Transparency = 0.7, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = b })
+	local t = text({
+		Size = UDim2.fromScale(1, 1), Text = label, Font = Enum.Font.GothamBold,
+		TextSize = ts or 12, TextColor3 = Color3.fromRGB(12, 12, 14), TextXAlignment = Enum.TextXAlignment.Center,
+		ZIndex = (props.ZIndex or 1) + 3, Parent = b,
+	})
+	b.Parent = props.Parent
+	return b, t
+end
+
+local clip = (typeof(setclipboard) == "function" and setclipboard) or (typeof(toclipboard) == "function" and toclipboard) or nil
+
+local function elevate() if typeof(setthreadidentity) == "function" then pcall(setthreadidentity, 8) end end
+local function try(fn) local ok, r = pcall(fn); if ok then return r end end
+
+local Animals       = try(function() return require(ReplicatedStorage.Datas.Animals) end) or {}
+local Mutations     = try(function() return require(ReplicatedStorage.Datas.Mutations) end) or {}
+local SharedAnimals = try(function() return require(ReplicatedStorage.Shared.Animals) end)
+local CustomRichTextController = try(function() return require(ReplicatedStorage.Controllers.CustomRichTextController) end)
+elevate()
+
+local function getAssetCache()
+	local c = ReplicatedStorage:FindFirstChild("Controllers")
+	c = c and c:FindFirstChild("AssetStreamController")
+	return c and c:FindFirstChild("AssetCache") or nil
+end
+local function getSharedModels()
+	local m = ReplicatedStorage:FindFirstChild("Models")
+	return m and m:FindFirstChild("Animals") or nil
+end
+local function safeClone(inst)
+	local ok, c = pcall(function()
+		local w = inst.Archivable; inst.Archivable = true
+		local cl = inst:Clone(); inst.Archivable = w; return cl
+	end)
+	return ok and c or nil
+end
+local function applyMutationSafe(model, mutation)
+	if not mutation or mutation == "None" or mutation == "" then return end
+	local md = Mutations[mutation]
+	if type(md) ~= "table" then return end
+	local pal
+	if md.Palettes then
+		local pi = tonumber(model:GetAttribute(mutation .. "Palette") or model:GetAttribute("Palette")) or 1
+		pal = md.Palettes[pi] or md.Palettes[1]
+	end
+	local mat
+	if md.Material then
+		local okm, m = pcall(function() return Enum.Material[md.Material] end)
+		if okm and m then mat = m end
+	end
+	local neonFlag = md.Neon or md.Glow or md.NeonAll
+	pcall(function()
+		for _, p in ipairs(model:GetDescendants()) do
+			if p:IsA("BasePart") then
+				for _, ex in ipairs(p:GetChildren()) do if ex:IsA("SurfaceAppearance") then ex:Destroy() end end
+				if pal and #pal > 0 then
+					local col
+					if mutation == "Rainbow" then
+						col = pal[((p.Position.X + p.Position.Y + p.Position.Z) % #pal) + 1] or pal[1]
+					else
+						local ci = tonumber(p:GetAttribute(mutation .. "Color") or p:GetAttribute("Color")) or 1
+						col = pal[ci] or pal[math.clamp(ci, 1, #pal)] or pal[1]
+					end
+					if typeof(col) == "Color3" then p.Color = col end
+				end
+				if mat then p.Material = mat
+				elseif neonFlag or p:GetAttribute("Neon") then p.Material = Enum.Material.Neon end
+			end
+		end
+	end)
+end
+local function getGameModel(index, mutation)
+	if SharedAnimals and SharedAnimals.GetAnimatedModel then
+		local ok, m = pcall(function() return SharedAnimals:GetAnimatedModel(index, mutation, {}) end)
+		elevate()
+		if ok and typeof(m) == "Instance" then return m, true end
+	end
+	elevate()
+end
+local function getBrainrotClone(index)
+	local cache, shared = getAssetCache(), getSharedModels()
+	local src = (cache and cache:FindFirstChild(index)) or (shared and shared:FindFirstChild(index))
+	if not src then
+		local plots = workspace:FindFirstChild("Plots")
+		if plots then for _, pl in ipairs(plots:GetChildren()) do local m = pl:FindFirstChild(index); if m and m:IsA("Model") then src = m; break end end end
+	end
+	if src and src:IsA("Model") then return safeClone(src) end
+end
+local indexCache = {}
+local function resolveIndex(name)
+	if type(name) ~= "string" then return name end
+	if Animals[name] ~= nil then return name end
+	if indexCache[name] then return indexCache[name] end
+	local key = string.lower(name)
+	for i, info in pairs(Animals) do
+		local disp = type(info) == "table" and info.DisplayName
+		if string.lower(tostring(i)) == key or (disp and string.lower(tostring(disp)) == key) then
+			indexCache[name] = tostring(i); return indexCache[name]
+		end
+	end
+	for _, folder in ipairs({ getAssetCache(), getSharedModels() }) do
+		if folder then
+			for _, child in ipairs(folder:GetChildren()) do
+				if string.lower(child.Name) == key then indexCache[name] = child.Name; return child.Name end
+			end
+		end
+	end
+	return name
+end
+local function playIdle(model, index)
+	pcall(function()
+		local f = ReplicatedStorage:FindFirstChild("Animations")
+		f = f and f:FindFirstChild("Animals")
+		local s = f and f:FindFirstChild(index or model.Name)
+		local idle = s and (s:FindFirstChild("Idle") or s:FindFirstChildWhichIsA("Animation"))
+		if not (idle and idle:IsA("Animation")) then return end
+		local an = model:FindFirstChildWhichIsA("Animator", true)
+		if not an then
+			local ac = model:FindFirstChildWhichIsA("AnimationController") or Instance.new("AnimationController", model)
+			an = Instance.new("Animator", ac)
+		end
+		for _, d in ipairs(model:GetDescendants()) do if d:IsA("BasePart") then d.Anchored = false end end
+		if model.PrimaryPart then model.PrimaryPart.Anchored = true end
+		local tr = an:LoadAnimation(idle); tr.Looped = true; tr.Priority = Enum.AnimationPriority.Idle
+		tr:Play(0.2); tr:AdjustSpeed(0.9)
+	end)
+end
+local function makeBrainrotModel(index, mutation)
+	if not index then return nil end
+	index = resolveIndex(index)
+	if mutation == "None" or mutation == "" then mutation = nil end
+	local m, fromGame = getGameModel(index, mutation)
+	if not m then m = getBrainrotClone(index) end
+	elevate()
+	if not m then return nil end
+	if m:IsA("BasePart") then local w = Instance.new("Model"); m.Parent = w; m = w end
+	for _, d in ipairs(m:GetDescendants()) do
+		if d:IsA("LuaSourceContainer") or d:IsA("Sound") or d:IsA("BillboardGui") or d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then d:Destroy()
+		elseif d:IsA("BasePart") then d.Anchored = true; d.CanCollide = false end
+	end
+	if mutation then applyMutationSafe(m, mutation) end
+	return m
+end
+local function resolveDisplayName(index)
+	local info = Animals[resolveIndex(index)]
+	return (type(info) == "table" and info.DisplayName) or tostring(index)
+end
+local function getBrainrotList(rarityFilter)
+	local list = {}
+	for i, info in pairs(Animals) do
+		if type(info) == "table" and info.Rarity then
+			local r = string.upper(tostring(info.Rarity))
+			if not rarityFilter or r == rarityFilter then
+				table.insert(list, { Index = tostring(i), Display = resolveDisplayName(tostring(i)), Rarity = r })
+			end
+		end
+	end
+	table.sort(list, function(a, b) return a.Display < b.Display end)
+	return list
+end
+
+local BALL, BLOCK, CYL = Enum.PartType.Ball, Enum.PartType.Block, Enum.PartType.Cylinder
+local UPRIGHT = CFrame.Angles(0, 0, math.rad(90))
+local NEON, METAL = Enum.Material.Neon, Enum.Material.Metal
+local function P(parent, shape, size, cf, color, mat)
+	local p = Instance.new("Part")
+	p.Anchored, p.CanCollide, p.CastShadow = true, false, false
+	p.Shape, p.Size, p.CFrame, p.Color = shape, size, cf, color
+	p.Material = mat or Enum.Material.SmoothPlastic
+	p.TopSurface, p.BottomSurface = Enum.SurfaceType.Smooth, Enum.SurfaceType.Smooth
+	p.Parent = parent
+	return p
+end
+local function disc(parent, at, y, diam, thick, color, mat)
+	return P(parent, CYL, Vector3.new(thick, diam, diam), at * CFrame.new(0, y, 0) * UPRIGHT, color, mat)
+end
+local function ball(parent, at, pos, size, color, mat)
+	return P(parent, BALL, Vector3.new(size, size, size), at * CFrame.new(pos), color, mat)
+end
+local GOLD_LIGHT = Color3.fromRGB(255, 230, 150)
+local GOLD_MID   = Color3.fromRGB(230, 180, 70)
+local GOLD_DEEP  = Color3.fromRGB(150, 100, 24)
+local GOLD_GLOW  = Color3.fromRGB(255, 245, 190)
+local IVORY      = Color3.fromRGB(252, 240, 200)
+local WEDGE = Enum.PartType.Wedge or Enum.PartType.Block
+
+-- Header badge: crown of gold with 5 gem points
+local function buildTree(parent, at)
+	at = at or CFrame.new()
+	disc(parent, at, 0.5, 4.4, 0.6, GOLD_DEEP, METAL)
+	disc(parent, at, 1.0, 3.6, 0.9, GOLD_MID, METAL)
+	disc(parent, at, 1.55, 3.0, 0.3, GOLD_GLOW, METAL)
+	for k = 0, 4 do
+		local a = (k / 5) * math.pi * 2
+		local x, z = math.cos(a) * 1.4, math.sin(a) * 1.4
+		local h = (k == 0 or k == 2 or k == 4) and 2.6 or 1.8
+		P(parent, BLOCK, Vector3.new(0.6, h, 0.6), at * CFrame.new(x, 1.8 + h / 2, z) * CFrame.Angles(0, math.rad(45), 0), GOLD_MID, METAL)
+		ball(parent, at, Vector3.new(x, 1.8 + h + 0.15, z), 0.35, GOLD_GLOW, NEON)
+	end
+	ball(parent, at, Vector3.new(0, 3.2, 0), 0.5, IVORY, NEON)
+end
+
+-- FEED tab: slow spinning radar dish (pass boxCol/ribCol for toast color override)
+local function buildPresent(parent, at, boxCol, ribCol, s)
+	at, s = at or CFrame.new(), s or 1
+	boxCol = boxCol or GOLD_MID
+	ribCol = ribCol or GOLD_GLOW
+	P(parent, CYL, Vector3.new(0.35, 1.6, 1.6) * s, at * CFrame.new(0, 0.2 * s, 0) * UPRIGHT, GOLD_DEEP, METAL)
+	P(parent, BLOCK, Vector3.new(0.3, 1.4, 0.3) * s, at * CFrame.new(0, 0.9 * s, 0), GOLD_DEEP, METAL)
+	P(parent, CYL, Vector3.new(0.5, 2.2, 2.2) * s, at * CFrame.new(0, 1.6 * s, 0) * CFrame.Angles(math.rad(35), 0, 0), boxCol, METAL)
+	P(parent, CYL, Vector3.new(0.52, 1.6, 1.6) * s, at * CFrame.new(0, 1.65 * s, 0.05 * s) * CFrame.Angles(math.rad(35), 0, 0), ribCol, NEON).Transparency = 0.1
+	P(parent, BLOCK, Vector3.new(0.15, 1.1, 0.15) * s, at * CFrame.new(0, 2.2 * s, -0.4 * s) * CFrame.Angles(math.rad(35), 0, 0), GOLD_GLOW, NEON)
+	ball(parent, at, Vector3.new(0, 2.7 * s, -0.75 * s), 0.25 * s, GOLD_GLOW, NEON)
+end
+
+-- SETTINGS tab: toothed gear
+local function buildOrnament(parent, at, col)
+	at = at or CFrame.new()
+	col = col or GOLD_MID
+	disc(parent, at, 0, 2.6, 0.5, GOLD_DEEP, METAL)
+	disc(parent, at, 0.02, 2.0, 0.55, col, METAL)
+	disc(parent, at, 0.04, 0.9, 0.6, GOLD_DEEP, METAL)
+	ball(parent, at, Vector3.new(0, 0, 0), 0.5, GOLD_GLOW, NEON)
+	for k = 0, 7 do
+		local a = (k / 8) * math.pi * 2
+		local x, z = math.cos(a) * 1.45, math.sin(a) * 1.45
+		P(parent, BLOCK, Vector3.new(0.55, 0.5, 0.75), at * CFrame.new(x, 0, z) * CFrame.Angles(0, -a, 0), GOLD_MID, METAL)
+	end
+end
+
+-- FIND tab: gold eye (ring + pupil + crosshair)
+local function buildMagnifier(parent)
+	local at = CFrame.new()
+	P(parent, CYL, Vector3.new(0.35, 2.6, 2.6), at * CFrame.Angles(math.rad(90), 0, 0) * UPRIGHT, GOLD_DEEP, METAL)
+	P(parent, CYL, Vector3.new(0.4, 2.0, 2.0), at * CFrame.Angles(math.rad(90), 0, 0) * UPRIGHT, GOLD_MID, METAL)
+	P(parent, CYL, Vector3.new(0.45, 1.3, 1.3), at * CFrame.Angles(math.rad(90), 0, 0) * UPRIGHT, IVORY, NEON)
+	ball(parent, at, Vector3.new(0, 0, 0.1), 0.55, GOLD_DEEP, METAL)
+	ball(parent, at, Vector3.new(0, 0, 0.2), 0.3, GOLD_GLOW, NEON)
+	P(parent, BLOCK, Vector3.new(2.8, 0.08, 0.08), at * CFrame.new(0, 0, -0.05), GOLD_GLOW, NEON)
+	P(parent, BLOCK, Vector3.new(0.08, 2.8, 0.08), at * CFrame.new(0, 0, -0.05), GOLD_GLOW, NEON)
+end
+
+-- TEST tab: faceted octahedral diamond
+local function buildFlask(parent)
+	local at = CFrame.new()
+	local function face(y, size, rot, col, mat)
+		P(parent, BLOCK, Vector3.new(size, 0.2, size), at * CFrame.new(0, y, 0) * CFrame.Angles(0, math.rad(rot), 0), col, mat)
+	end
+	face(-1.0, 0.3, 0,  GOLD_DEEP, METAL)
+	face(-0.6, 0.9, 22, GOLD_MID, METAL)
+	face(-0.25, 1.5, 45, GOLD_GLOW, NEON)
+	face(0.1, 1.9, 0,   IVORY, NEON)
+	face(0.45, 1.5, 22, GOLD_GLOW, NEON)
+	face(0.8, 0.9, 45,  GOLD_MID, METAL)
+	face(1.1, 0.3, 0,   GOLD_LIGHT, METAL)
+	ball(parent, at, Vector3.new(0, 0.1, 0), 0.4, IVORY, NEON)
+end
+
+local spinners = {}
+local function updateSpinner(s, dt)
+	s.angle += dt * (s.speed + s.boost)
+	s.boost = math.max(0, s.boost - dt * 14)
+	local cx, cz = s.cx or 0, s.cz or 0
+	s.cam.CFrame = CFrame.lookAt(Vector3.new(cx + math.sin(s.angle) * s.dist, s.h, cz + math.cos(s.angle) * s.dist), Vector3.new(cx, s.look, cz))
+end
+local function viewport3D(props, build, cfg)
+	local vf = new("ViewportFrame", {
+		BackgroundTransparency = 1, Ambient = cfg.ambient or Color3.fromRGB(150, 150, 160),
+		LightColor = Color3.fromRGB(255, 242, 225), LightDirection = Vector3.new(-0.6, -1, -0.5),
+	})
+	for k, v in pairs(props) do if k ~= "Parent" then vf[k] = v end end
+	local model = Instance.new("Model"); build(model); model.Parent = vf
+	local cam = Instance.new("Camera"); cam.FieldOfView = cfg.fov or 40; cam.Parent = vf
+	vf.CurrentCamera = cam
+	local s = { cam = cam, dist = cfg.dist, h = cfg.h, look = cfg.look, speed = cfg.speed or 0.45, angle = math.random() * 6, boost = 0 }
+	updateSpinner(s, 0); table.insert(spinners, s)
+	vf.Parent = props.Parent
+	return vf, s
+end
+local function brainrotView(props, index, mutation)
+	local vf = new("ViewportFrame", {
+		BackgroundTransparency = 1, Ambient = Color3.fromRGB(200, 200, 200),
+		LightColor = Color3.fromRGB(255, 245, 220), LightDirection = Vector3.new(-0.3, -1, -0.4),
+	})
+	for k, v in pairs(props) do if k ~= "Parent" then vf[k] = v end end
+	local cam = Instance.new("Camera"); cam.FieldOfView = 40; cam.Parent = vf
+	vf.CurrentCamera = cam
+	local world = Instance.new("WorldModel"); world.Parent = vf
+	local ph = text({ Size = UDim2.fromScale(1, 1), Text = "...", TextColor3 = C.Sub, TextSize = 12, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Center, Parent = vf })
+	vf.Parent = props.Parent
+	local function tryShow()
+		local real = resolveIndex(index)
+		local m = makeBrainrotModel(real, mutation)
+		if not m then return false end
+		pcall(function() m:PivotTo(CFrame.new()) end)
+		m.Parent = world
+		playIdle(m, real)
+		local cf, size = m:GetBoundingBox()
+		local r = math.max(size.Magnitude / 2, 0.5)
+		local s = {
+			cam = cam, dist = r / math.tan(math.rad(20)) * 1.05,
+			h = cf.Position.Y + r * 0.3, look = cf.Position.Y,
+			cx = cf.Position.X, cz = cf.Position.Z,
+			speed = 0.45, angle = math.random() * 6, boost = 0,
+		}
+		updateSpinner(s, 0); table.insert(spinners, s)
+		ph.Visible = false; return true
+	end
+	if not tryShow() then
+		ph.Text = "?"
+		task.spawn(function()
+			for _ = 1, 10 do task.wait(3); if not vf.Parent then return end; if tryShow() then return end end
+		end)
+	end
+	return vf
+end
+
+local CAM_TREE     = { dist = 9, h = 3.6, look = 2.4 }
+local CAM_PRESENT  = { dist = 6.0, h = 2.2, look = 1.3, speed = 0.5 }
+local CAM_ORNAMENT = { dist = 5.0, h = 1.6, look = 0, speed = 0.55, ambient = Color3.fromRGB(220, 210, 200) }
+local CAM_MAG      = { dist = 4.6, h = 0.3, look = 0, speed = 0.5 }
+local CAM_FLASK    = { dist = 4.6, h = 0.2, look = 0.1, speed = 0.5 }
+
+local function guiParent()
+	local ok, h = pcall(function() return gethui() end)
+	if ok and typeof(h) == "Instance" then return h end
+	local ok2 = pcall(function() local f = Instance.new("Folder"); f.Parent = game:GetService("CoreGui"); f:Destroy() end)
+	if ok2 then return game:GetService("CoreGui") end
+	return LP:WaitForChild("PlayerGui")
+end
+
+local PARENT = guiParent()
+local oldGui = PARENT:FindFirstChild(NAME)
+if oldGui then oldGui:Destroy() end
+local gui = new("ScreenGui", {
+	Name = NAME, ResetOnSpawn = false, IgnoreGuiInset = true,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999, Parent = PARENT,
+})
+gui:SetAttribute("Build", BUILD_ID)
+local State = {
+	open = false, snow = true, lights = true, border = true, toasts = true,
+	listeningKey = false, autoTrade = true, ogOnly = true, autoSpam = false,
+	acceptSound = true, acceptSoundId = "9125402735", acceptVolume = 0.5,
+	blacklist = {},
+}
+local function isBlacklisted(un)
+	if type(un) ~= "string" or un == "" then return false end
+	return State.blacklist[string.lower(un)] == true
+end
+
+local toastHolder = new("Frame", {
+	AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -20, 1, -20),
+	Size = UDim2.fromOffset(300, 400), BackgroundTransparency = 1, Parent = gui,
+}, { new("UIListLayout", { VerticalAlignment = Enum.VerticalAlignment.Bottom, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }) })
+local toastCount = 0
+local function toast(title, msg, color)
+	if not State.toasts then return end
+	toastCount += 1
+	color = color or C.Green
+	local holder = new("Frame", { Size = UDim2.new(1, 0, 0, 60), BackgroundTransparency = 1, LayoutOrder = toastCount, Parent = toastHolder })
+	local card = new("Frame", { Size = UDim2.fromScale(1, 1), Position = UDim2.new(1, 40, 0, 0), BackgroundColor3 = C.Panel, Parent = holder }, {
+		corner(12), grad(SEQ_CARD_METAL, 90),
+		new("Frame", { Size = UDim2.new(0, 3, 1, -20), Position = UDim2.fromOffset(10, 10), BackgroundColor3 = color, BorderSizePixel = 0 }, { corner(2) }),
+		text({ Text = title, Font = Enum.Font.GothamBold, TextSize = 14, Position = UDim2.fromOffset(62, 11), Size = UDim2.new(1, -74, 0, 18), TextTruncate = Enum.TextTruncate.AtEnd }),
+		text({ Text = msg, TextSize = 12, TextColor3 = C.Sub, Position = UDim2.fromOffset(62, 31), Size = UDim2.new(1, -74, 0, 18), TextTruncate = Enum.TextTruncate.AtEnd }),
+	})
+	new("UIStroke", { Thickness = 1, Color = C.Stroke, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = card })
+	viewport3D({ Position = UDim2.fromOffset(16, 9), Size = UDim2.fromOffset(42, 42), Parent = card }, function(m)
+		buildPresent(m, nil, color, C.Gold)
+	end, CAM_PRESENT)
+	local bar = new("Frame", { Size = UDim2.new(1, -20, 0, 2), Position = UDim2.new(0, 10, 1, -5), BackgroundColor3 = color, BorderSizePixel = 0, Parent = card }, { corner(1) })
+	tween(card, 0.45, { Position = UDim2.new() }, Enum.EasingStyle.Back)
+	tween(bar, 3, { Size = UDim2.new(0, 0, 0, 2) }, Enum.EasingStyle.Linear)
+	task.delay(3, function()
+		tween(card, 0.3, { Position = UDim2.new(1, 40, 0, 0) }, Enum.EasingStyle.Quint, Enum.EasingDirection.In)
+		task.wait(0.32); holder:Destroy()
+	end)
+end
+
+local RemoteBindings = (function()
+	local api, bound, links, destroyed = {}, {}, {}, {}
+	local disposed = false
+	local function expected(r) return r == "search" and TradeConfig.SearchRemoteName or TradeConfig.RemoteName end
+	local function valid(r) return typeof(r) == "Instance" and not destroyed[r] and r:IsA("RemoteFunction") end
+	function api.resolve(role)
+		if disposed then return nil, "Stopped" end
+		if role ~= "search" and role ~= "trade" then return nil, "Unknown role" end
+		if valid(bound[role]) then return bound[role] end
+		local p = ReplicatedStorage:FindFirstChild("Packages")
+		local net = p and p:FindFirstChild("Net")
+		if not net then return nil, "Net missing" end
+		local r = net:FindFirstChild(expected(role))
+		if not valid(r) then return nil, "Remote unavailable: " .. expected(role) end
+		bound[role] = r
+		if not links[r] then
+			links[r] = r.Destroying:Connect(function()
+				destroyed[r] = true
+				for k, v in pairs(bound) do if v == r then bound[k] = nil end end
+			end)
+		end
+		return r
+	end
+	function api.runInternal(op, ...) return op(...) end
+	function api.diagnostics()
+		local l = { "Backup transport: captures only" }
+		for _, role in ipairs({ "search", "trade" }) do
+			local d = "not selected"
+			if valid(bound[role]) then local ok, p = pcall(function() return bound[role]:GetFullName() end); d = ok and p or bound[role].Name end
+			table.insert(l, role .. ": " .. d)
+		end
+		return table.concat(l, "\n")
+	end
+	gui.Destroying:Connect(function()
+		disposed = true
+		for _, c in pairs(links) do c:Disconnect() end
+		table.clear(links); table.clear(bound); table.clear(destroyed)
+	end)
+	return api
+end)()
+
+local GameTrade = (function()
+	local api, cm, cc = {}, nil, nil
+	local disposed, state = false, "not checked"
+	local function et(v) if type(v) == "table" then v = v.message or v.Message or v.error or v.Error or v end; return v ~= nil and tostring(v) or "rejected" end
+	function api.prepare()
+		if disposed or not gui.Parent then return nil, "Hub closed" end
+		local c = ReplicatedStorage:FindFirstChild("Controllers")
+		local m = c and c:FindFirstChild("TradeController")
+		if not m or not m:IsA("ModuleScript") then state = "TradeController missing"; return nil, state end
+		local controller = cm == m and cc or nil
+		if not controller then
+			local ok, r = pcall(require, m)
+			if not ok then state = "load failed: " .. tostring(r); return nil, state end
+			controller = r
+		end
+		if type(controller) ~= "table" or type(controller.SendInvite) ~= "function" then state = "SendInvite missing"; return nil, state end
+		cm, cc, state = m, controller, "ready"
+		return { route = "controller", controller = controller }
+	end
+	function api.invite(ctx, uid, e)
+		if disposed or not gui.Parent then error("Hub closed", 0) end
+		e.controllerState = "dispatched"
+		local function completed(s, err)
+			if disposed or not gui.Parent then return end
+			e.controllerCallback = "s=" .. tostring(s) .. " e=" .. (err ~= nil and et(err) or "nil")
+			if s == true then e.controllerState = "ok" else e.controllerState = "rejected"; if s ~= nil or err ~= nil then e.controllerError = et(err or s) end end
+		end
+		local ok, err = pcall(ctx.controller.SendInvite, ctx.controller, uid, completed)
+		if not ok then e.controllerState, e.controllerError = "threw", et(err); error("Game TradeController failed: " .. et(err), 0) end
+		return true
+	end
+	function api.diagnostics() return "Game controller: " .. state end
+	gui.Destroying:Connect(function() disposed = true; cm, cc = nil, nil end)
+	return api
+end)()
+
+local LiveBoard = (function()
+	local api, states, pending = {}, {}, {}
+	local disposed, worker, claimCallback, pendingCount = false, nil, nil, 0
+	local MAX_BOARDS, MAX_ENTRIES, MAX_MODEL_NODES = 64, 500, 512
+	local catalog, catalogAt = {}, -math.huge
+	local INVALID = { [""] = true, unclaimed = true, unknown = true, none = true, null = true, ["..."] = true }
+	local function normalize(v) if type(v) ~= "string" then return "" end; return string.lower(v:gsub("<[^>]*>", ""):match("^%s*(.-)%s*$")) end
+	local function validName(v)
+		if type(v) ~= "string" then return nil end
+		local n = v:gsub("<[^>]*>", ""):match("^%s*(.-)%s*$"):gsub("^@", "")
+		if #n < 3 or #n > 20 or INVALID[string.lower(n)] or not n:match("^[%w_]+$") then return nil end
+		return n
+	end
+	local function validId(v) local i = tonumber(v); return i and i > 0 and i % 1 == 0 and i <= 9007199254740991 and i or nil end
+	local function at(root, ...) for _, n in ipairs({ ... }) do root = root and root:FindFirstChild(n) end; return root end
+	local function refreshCatalog()
+		local now = os.clock()
+		if now - catalogAt < 2 and next(catalog) then return end
+		catalogAt, catalog = now, {}
+		local function add(name, index)
+			local key = normalize(tostring(name or ""))
+			if key == "" then return end
+			if catalog[key] and catalog[key] ~= index then catalog[key] = false
+			elseif catalog[key] == nil then catalog[key] = index end
+		end
+		for i, info in pairs(Animals) do
+			if type(info) == "table" and info.Rarity ~= nil then
+				add(i, tostring(i))
+				if type(info.DisplayName) == "string" then add(info.DisplayName, tostring(i)) end
+			end
+		end
+	end
+	local function entries()
+		local result, pg, bc = {}, LP:FindFirstChild("PlayerGui"), 0
+		if not pg then return result end
+		for _, board in ipairs(pg:GetChildren()) do
+			if board ~= gui and (board:IsA("SurfaceGui") or board.Name == "SurfaceGui") then
+				local sc = board:FindFirstChild("ScrollingFrame")
+				if sc then
+					bc += 1; if bc > MAX_BOARDS then break end
+					for _, e in ipairs(sc:GetChildren()) do
+						if e:IsA("Frame") and e.Visible ~= false and e.Name ~= "ServerTemplate" and e.Name ~= "GlobalTemplate" and e:FindFirstChild("Filler") then
+							table.insert(result, e)
+							if #result >= MAX_ENTRIES then return result end
+						end
+					end
+				end
+			end
+		end
+		return result
+	end
+	local function isCurrent(entry)
+		local sc = entry.Parent
+		local b = sc and sc.Parent
+		local pg = LP:FindFirstChild("PlayerGui")
+		return sc and sc.Name == "ScrollingFrame" and b and (b:IsA("SurfaceGui") or b.Name == "SurfaceGui") and b ~= gui and b.Parent == pg
+	end
+	local function labelAnimal(parent)
+		if not parent then return nil end
+		for _, o in ipairs(parent:GetChildren()) do
+			if o:IsA("TextLabel") then local i = catalog[normalize(o.Text)]; if i then return i end end
+		end
+	end
+	local function readEntry(e)
+		local f = e:FindFirstChild("Filler")
+		local pb = f and f:FindFirstChild("PlayerBg")
+		if not f or not pb then return nil end
+		local unl = pb:FindFirstChild("Username")
+		local vis = unl and unl.Visible ~= false
+		local name = vis and validName(unl.Text) or nil
+		local hs = pb:FindFirstChild("Headshot")
+		local id = hs and hs:IsA("ImageLabel") and type(hs.Image) == "string" and validId(hs.Image:match("id=(%d+)")) or nil
+		if vis and not name then id = nil end
+		local bb = f:FindFirstChild("BrainrotBg")
+		local world = at(bb, "BrainrotViewport", "WorldModel")
+		local animal, mutation
+		local bm = e:GetAttribute("Mutation") or f:GetAttribute("Mutation")
+		if type(bm) == "string" and bm ~= "" and string.lower(bm) ~= "none" and string.lower(bm) ~= "base" then mutation = bm end
+		if world then
+			local stack, visited = { world }, 0
+			while #stack > 0 do
+				local o = table.remove(stack); visited += 1
+				if visited > MAX_MODEL_NODES then return nil end
+				if o:IsA("Model") and o.Name ~= "WorldModel" then
+					local i = catalog[normalize(o.Name)]
+					if i then if animal and animal ~= i then return nil end; animal = i end
+				end
+				if not mutation then
+					local a = o:GetAttribute("__mutation")
+					if type(a) == "string" and a ~= "" and string.lower(a) ~= "none" and string.lower(a) ~= "base" then mutation = a end
+				end
+				local ch = o:GetChildren()
+				if #ch + visited > MAX_MODEL_NODES then return nil end
+				for _, c in ipairs(ch) do table.insert(stack, c) end
+			end
+		end
+		if not animal then animal = labelAnimal(bb) or labelAnimal(f:FindFirstChild("Bar")) end
+		if not animal then
+			local t = f:FindFirstChild("Title")
+			if t and t:IsA("TextLabel") then animal = catalog[normalize(t.Text)] or nil end
+		end
+		return { name = name, id = id, animal = animal, mutation = mutation }
+	end
+	function api.resolve(un, uid)
+		if disposed or not gui.Parent then return nil end
+		refreshCatalog()
+		local wn, wid = normalize(validName(un)), validId(uid)
+		if wn == "" and not wid then return nil end
+		local found, fe, matches = nil, nil, 0
+		for _, e in ipairs(entries()) do
+			local ok, r = pcall(readEntry, e)
+			if ok and r then
+				local m = wid and r.id and wid == r.id
+				if not r.id and wn ~= "" and r.name then m = normalize(r.name) == wn end
+				if not wid and wn ~= "" and r.name then m = normalize(r.name) == wn end
+				if m then matches += 1; if matches > 1 then return nil end; found, fe = r, e end
+			end
+		end
+		if found and found.animal then return found.animal, found.mutation, fe end
+		return nil
+	end
+	local function ownerKey(r) if r.id then return "id:" .. tostring(r.id) end; if r.name then return "name:" .. normalize(r.name) end end
+	local function claimKey(r, id) return tostring(id) .. "|" .. r.animal .. "|" .. tostring(r.mutation or "") end
+	local function emit(entry, state, record, name, id)
+		if disposed or not gui.Parent or not claimCallback or not isCurrent(entry) or not record.animal then return end
+		local key = claimKey(record, id)
+		if state.delivered == key then return end
+		state.delivered = key
+		local cb = claimCallback
+		task.spawn(function() if not disposed and gui.Parent and claimCallback == cb and isCurrent(entry) then pcall(cb, name, id, record.animal, record.mutation, entry) end end)
+	end
+	local function process(entry)
+		local r = readEntry(entry); if not r then return end
+		local s = states[entry]; if not s then s = {}; states[entry] = s end
+		local key = ownerKey(r)
+		if not key then s.delivered, s.pending, s.failed, s.completedLookup = nil, nil, nil, nil; return end
+		if not r.animal then return end
+		if r.name and r.id then emit(entry, s, r, r.name, r.id); return end
+		local lk = key .. "|" .. r.animal .. "|" .. tostring(r.mutation or "")
+		if s.pending == lk or s.failed == lk or s.completedLookup == lk or pendingCount >= 8 then return end
+		s.pending = lk; pendingCount += 1
+		local thread
+		thread = task.defer(function()
+			local ok, res = pcall(function()
+				if r.id then return Players:GetNameFromUserIdAsync(r.id) end
+				for _, p in ipairs(Players:GetPlayers()) do if normalize(p.Name) == normalize(r.name) then return p.UserId end end
+				return Players:GetUserIdFromNameAsync(r.name)
+			end)
+			pending[thread] = nil; pendingCount = math.max(0, pendingCount - 1)
+			if disposed or not gui.Parent or states[entry] ~= s or s.pending ~= lk or not isCurrent(entry) then return end
+			s.pending = nil
+			local latest = readEntry(entry)
+			if not latest or latest.animal ~= r.animal or latest.mutation ~= r.mutation then return end
+			local name, id = r.name, r.id
+			if r.id then if latest.id ~= r.id then return end; name = ok and validName(res) or nil
+			else if normalize(latest.name) ~= normalize(r.name) then return end; id = ok and validId(res) or nil; if latest.id and latest.id ~= id then return end end
+			if not name or not id then s.failed = lk; return end
+			s.completedLookup = lk
+			emit(entry, s, latest, name, id)
+		end)
+		pending[thread] = true
+	end
+	local function poll()
+		refreshCatalog()
+		local present = {}
+		for _, e in ipairs(entries()) do present[e] = true; pcall(process, e) end
+		for e in pairs(states) do if not present[e] then states[e] = nil end end
+	end
+	function api.watchClaims(cb)
+		if disposed or not gui.Parent or type(cb) ~= "function" then return end
+		claimCallback = cb
+		if worker then return end
+		worker = task.defer(function() while not disposed and gui.Parent and claimCallback do pcall(poll); task.wait(1) end; worker = nil end)
+	end
+	function api.findBoardTemplates()
+		local pg = LP:FindFirstChild("PlayerGui"); if not pg then return nil end
+		for _, b in ipairs(pg:GetChildren()) do
+			if b ~= gui and (b:IsA("SurfaceGui") or b.Name == "SurfaceGui") then
+				local sc = b:FindFirstChild("ScrollingFrame")
+				if sc then
+					local gt = sc:FindFirstChild("GlobalTemplate") or sc:FindFirstChild("ServerTemplate")
+					if gt then return sc, gt end
+				end
+			end
+		end
+	end
+	function api.destroy()
+		if disposed then return end
+		disposed, claimCallback = true, nil
+		if worker then pcall(task.cancel, worker); worker = nil end
+		for t in pairs(pending) do pcall(task.cancel, t) end
+		table.clear(pending); pendingCount = 0; table.clear(states); table.clear(catalog)
+	end
+	gui.Destroying:Connect(api.destroy)
+	return api
+end)()
+
+local function brainrotRarity(index)
+	local info = Animals[resolveIndex(tostring(index or "Unknown"))]
+	if type(info) ~= "table" or type(info.Rarity) ~= "string" then return nil end
+	return string.upper(info.Rarity:match("^%s*(.-)%s*$"))
+end
+
+local function notificationAnimal(eventId, ...)
+	local candidates, visited = {}, {}
+	local remaining = 64
+	local function add(v) if type(v) ~= "string" then return end; local i = resolveIndex(v:match("^%s*(.-)%s*$")); if type(Animals[i]) == "table" and Animals[i].Rarity ~= nil then candidates[i] = true end end
+	local function read(v, depth)
+		if remaining <= 0 then return end
+		remaining -= 1
+		if type(v) == "string" then add(v); return end
+		if type(v) ~= "table" or depth >= 3 or visited[v] then return end
+		visited[v] = true
+		for _, f in ipairs({ "Index", "AnimalIndex", "Animal", "AnimalName", "Brainrot", "BrainrotName", "Name" }) do read(v[f], depth + 1) end
+		for i = 1, math.min(#v, 16) do read(v[i], depth + 1) end
+	end
+	add(eventId)
+	for i = 1, math.min(select("#", ...), 16) do read(select(i, ...), 0) end
+	local result
+	for i in pairs(candidates) do if result then return nil, true end; result = i end
+	return result, false
+end
+
+local function copyTradeError(e)
+	local m = e.lastTradeError or (e.dispatchRoute and "No error reported")
+	if not m then toast("Trade details", "No trade error recorded.", C.Gold); return end
+	local d = "Build: " .. BUILD_ID .. "\n" .. GameTrade.diagnostics() .. "\n" .. RemoteBindings.diagnostics()
+		.. "\nUsername: " .. tostring(e.username) .. "\nUser ID: " .. tostring(e.userId)
+		.. "\nRoute: " .. tostring(e.dispatchRoute or "not selected")
+		.. "\nController: " .. tostring(e.controllerState or "not called")
+		.. "\nCallback: " .. tostring(e.controllerCallback or "not called")
+		.. "\nStage: " .. tostring(e.lastTradeErrorKind) .. "\nError: " .. tostring(m)
+	if clip and pcall(clip, d) then toast("Error copied", "Clipboard ready.", C.Green) else warn("[Yonni Hub] " .. d); toast("Trade details", "Printed to console.", C.Gold) end
+end
+
+local function gameRemote(name, label)
+	local role = label == "Search" and "search" or "trade"
+	local r, reason = RemoteBindings.resolve(role)
+	if not r then error(reason or (label .. " missing"), 0) end
+	return r
+end
+local gameRemoteBusy = false
+local function withGameRemoteLock(op, isCurrent)
+	while gameRemoteBusy do if not gui.Parent or (isCurrent and not isCurrent()) then error("Cancelled", 0) end; task.wait(0.05) end
+	if not gui.Parent or (isCurrent and not isCurrent()) then error("Cancelled", 0) end
+	gameRemoteBusy = true
+	local r = table.pack(pcall(RemoteBindings.runInternal, op))
+	gameRemoteBusy = false
+	if not r[1] then error(r[2], 0) end
+	return table.unpack(r, 2, r.n)
+end
+
+local trade = createTradeController({
+	now = os.clock, spawn = task.spawn, wait = task.wait, delay = task.delay,
+	localUserId = LP.UserId,
+	resolveName = function(un)
+		for _, p in ipairs(Players:GetPlayers()) do if string.lower(p.Name) == string.lower(un) then return p.UserId end end
+		return Players:GetUserIdFromNameAsync(un)
+	end,
+	canAutoTrade = function(e)
+		if e.source ~= "live" then return false, "Not a live detection" end
+		if isBlacklisted(e.username) then return false, "Blacklisted" end
+		e.rarity = brainrotRarity(e.brainrot)
+		if State.ogOnly and e.rarity ~= "OG" then
+			if not e.rarity then return false, "Rarity unknown (OG only)" end
+			return false, "Skipped " .. e.rarity .. " (OG only)"
+		end
+		return true
+	end,
+	prepareRequest = function(uid, e)
+		e.controllerState, e.controllerError, e.controllerCallback = nil, nil, nil
+		local ctx, reason = GameTrade.prepare()
+		if ctx then e.dispatchRoute = "controller"; ctx.entry = e; return ctx end
+		e.controllerUnavailableReason = reason
+		e.dispatchRoute = "captured"
+		local r = gameRemote(TradeConfig.RemoteName, "Trade")
+		return { route = "captured", remote = r, argument = TradeConfig.TradeArgument }
+	end,
+	invoke = function(uid, prepared)
+		if prepared.route == "controller" then return GameTrade.invite(prepared, uid, prepared.entry) end
+		return withGameRemoteLock(function()
+			local r = prepared.remote:InvokeServer(prepared.argument, uid)
+			if not r then error(r == false and "Trade rejected" or "Not confirmed", 0) end
+			return r
+		end)
+	end,
+	onStatus = function(e, m, k)
+		e.tradeStatus = m
+		if e.statusLabel and e.statusLabel.Parent then
+			e.statusLabel.Text = m
+			e.statusLabel.TextColor3 = k == "error" and C.Red or (k == "success" and C.Green or C.Sub)
+		end
+	end,
+	onSent = function(e)
+		e.sentAt = os.time()
+		local el = tonumber(e.sendElapsed) or 0
+		local speed = el < 1 and string.format("%dms", math.max(1, math.floor(el * 1000))) or string.format("%.2fs", el)
+		e.tradeStatus = "Sent"
+		if e.statusLabel and e.statusLabel.Parent then e.statusLabel.Text = "Sent"; e.statusLabel.TextColor3 = C.Green end
+		local bl = ""
+		if e.source == "live" and e.display and e.display ~= "Unknown" then bl = " · " .. e.display end
+		toast("sent trade to " .. e.username, "@" .. e.username .. bl .. " · in " .. speed, C.Green)
+	end,
+	onError = function(e, m)
+		toast("Trade failed", e.username .. ": " .. tostring(m), C.Red)
+		warn("[Yonni Hub] Trade error: " .. tostring(m))
+	end,
+}, TradeConfig)
+gui.Destroying:Connect(function() trade.destroy() end)
+
+local function makeDraggable(handle, target)
+	local dragging, moved, startPos, startInput = false, false, nil, nil
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, moved = true, false
+			startPos, startInput = target.Position, input.Position
+			local con; con = input.Changed:Connect(function() if input.UserInputState == Enum.UserInputState.End then dragging = false; con:Disconnect() end end)
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if not dragging then return end
+		if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then return end
+		local d = input.Position - startInput
+		if d.Magnitude > 4 then moved = true end
+		if moved then tween(target, 0.08, { Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y) }, Enum.EasingStyle.Sine) end
+	end)
+	return function() return moved end
+end
+
+local ICON = 92
+local orbHolder = new("Frame", {
+	Size = UDim2.fromOffset(ICON + 20, ICON + 46),
+	Position = UDim2.new(0, 16, 0.5, -(ICON + 46) / 2),
+	BackgroundTransparency = 1, Parent = gui,
+})
+local glowOuter = new("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0, 10 + ICON / 2),
+	Size = UDim2.fromOffset(ICON + 18, ICON + 18), BackgroundColor3 = C.Gold,
+	BackgroundTransparency = 0.9, Parent = orbHolder,
+}, { corner((ICON + 18) / 2) })
+local orb = new("TextButton", {
+	AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 10),
+	Size = UDim2.fromOffset(ICON, ICON), BackgroundColor3 = C.White,
+	Text = "", AutoButtonColor = false, ZIndex = 2, Parent = orbHolder,
+}, { corner(ICON / 2), new("UIGradient", { Color = ColorSequence.new(Color3.fromRGB(30, 30, 35), Color3.fromRGB(14, 14, 17)), Rotation = 90 }) })
+new("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.fromScale(0.5, 0.04),
+	Size = UDim2.new(0.78, 0, 0.34, 0), BackgroundColor3 = C.White,
+	BackgroundTransparency = 0.88, BorderSizePixel = 0, ZIndex = 3, Parent = orb,
+}, { corner(ICON / 2) })
+local orbRing = new("UIStroke", { Thickness = 2, Color = C.White, Transparency = 0.15, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = orb })
+local orbRingGrad = new("UIGradient", { Color = SEQ_CHROME_GOLD, Parent = orbRing })
+
+local _, orbSpin = viewport3D({
+	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+	Size = UDim2.new(1, 6, 1, 6), ZIndex = 3, Parent = orb,
+}, function(m) buildOrnament(m, nil, C.Gold) end, CAM_ORNAMENT)
+local orbLabelFrame = new("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, ICON + 18),
+	Size = UDim2.fromOffset(78, 20), BackgroundColor3 = C.White, ZIndex = 4, Parent = orbHolder,
+}, { corner(6), stroke(C.Stroke, 1) })
+local orbLabelGrad = grad(ColorSequence.new(C.Red, C.RedDark), 90)
+orbLabelGrad.Parent = orbLabelFrame
+local orbLabel = text({
+	Size = UDim2.fromScale(1, 1), Text = "OPEN", Font = Enum.Font.GothamBlack,
+	TextSize = 11, TextColor3 = C.White, TextXAlignment = Enum.TextXAlignment.Center,
+	ZIndex = 5, Parent = orbLabelFrame,
+})
+pressable(orb, 1.08)
+local orbWasDragged = makeDraggable(orb, orbHolder)
+
+local win = new("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+	Size = UDim2.fromOffset(W, H), BackgroundTransparency = 1, Visible = false, Parent = gui,
+})
+local winScale = new("UIScale", { Scale = 0, Parent = win })
+for i, tr in ipairs({ 0.84, 0.92 }) do
+	new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 6),
+		Size = UDim2.new(1, i * 10, 1, i * 10), BackgroundColor3 = Color3.new(0, 0, 0),
+		BackgroundTransparency = tr, ZIndex = 0, Parent = win,
+	}, { corner(16 + i * 6) })
+end
+local main = new("Frame", {
+	Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.White,
+	ClipsDescendants = true, ZIndex = 1, Parent = win,
+}, { corner(16), grad(ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(24, 24, 28)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(13, 13, 15)),
+}), 150) })
+local border = new("UIStroke", { Thickness = 1.5, Color = C.White, Transparency = 0.25, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = main })
+local borderGrad = new("UIGradient", { Color = SEQ_CHROME_GOLD, Parent = border })
+
+local accentBar = new("Frame", {
+	Size = UDim2.new(1, -36, 0, 1), Position = UDim2.fromOffset(18, 74),
+	BackgroundColor3 = C.Gold, BorderSizePixel = 0, ZIndex = 5, Parent = main,
+}, { corner(1) })
+local accentGrad = new("UIGradient", {
+	Color = SEQ_CHROME_GOLD,
+	Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 1),
+		NumberSequenceKeypoint.new(0.5, 0),
+		NumberSequenceKeypoint.new(1, 1),
+	}),
+	Parent = accentBar,
+})
+
+local header = new("Frame", { Position = UDim2.fromOffset(0, 18), Size = UDim2.new(1, 0, 0, 56), BackgroundTransparency = 1, ZIndex = 2, Parent = main })
+local badge = new("Frame", { Position = UDim2.fromOffset(16, 6), Size = UDim2.fromOffset(44, 44), BackgroundColor3 = C.Panel, Parent = header }, { corner(12), stroke(C.Stroke, 1) })
+viewport3D({ Size = UDim2.fromScale(1, 1), Parent = badge }, function(m) buildTree(m) end, CAM_TREE)
+local titleLabel = text({ Text = "YONNI HUB", Font = Enum.Font.GothamBlack, TextSize = 19, TextColor3 = C.White, Position = UDim2.fromOffset(74, 7), Size = UDim2.fromOffset(300, 23), Parent = header })
+local titleGrad = grad(SEQ_RGG, 0); titleGrad.Parent = titleLabel
+text({
+	Position = UDim2.fromOffset(74, 31), Size = UDim2.fromOffset(280, 16),
+	Text = "trade sniper  ·  join gg/eztp",
+	TextColor3 = C.Sub, Font = Enum.Font.Gotham, TextSize = 12,
+	TextXAlignment = Enum.TextXAlignment.Left, Parent = header,
+})
+
+local function roundButton(label, xOff, hoverCol)
+	local b = new("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, xOff, 0.5, 0),
+		Size = UDim2.fromOffset(30, 30), BackgroundColor3 = C.Card, Text = label,
+		TextColor3 = C.Sub, Font = Enum.Font.GothamBold, TextSize = 14,
+		AutoButtonColor = false, Parent = header,
+	}, { corner(9), stroke(C.Stroke, 1) })
+	b.MouseEnter:Connect(function() tween(b, 0.15, { BackgroundColor3 = hoverCol, TextColor3 = C.White }) end)
+	b.MouseLeave:Connect(function() tween(b, 0.15, { BackgroundColor3 = C.Card, TextColor3 = C.Sub }) end)
+	pressable(b, 1.06)
+	return b
+end
+local closeBtn = roundButton("×", -16, C.Red)
+local minBtn   = roundButton("–", -52, C.StrokeHi)
+local caughtPill = new("TextLabel", {
+	AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -92, 0.5, 0),
+	Size = UDim2.fromOffset(96, 30), BackgroundColor3 = C.Card, Text = "0 caught",
+	TextColor3 = C.Gold, Font = Enum.Font.GothamBold, TextSize = 13, Parent = header,
+}, { corner(9), stroke(C.Stroke, 1) })
+makeDraggable(header, win)
+
+local SIDEBAR_W = 108
+local tabBar = new("Frame", {
+	Position = UDim2.fromOffset(14, 82), Size = UDim2.new(0, SIDEBAR_W, 1, -96),
+	BackgroundColor3 = C.Panel, ZIndex = 2, Parent = main,
+}, {
+	corner(14),
+	grad(ColorSequence.new(Color3.fromRGB(22, 22, 26), Color3.fromRGB(16, 16, 19)), 90),
+	new("UIListLayout", { FillDirection = Enum.FillDirection.Vertical, Padding = UDim.new(0, 8), HorizontalAlignment = Enum.HorizontalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder }),
+	new("UIPadding", { PaddingTop = UDim.new(0, 14), PaddingBottom = UDim.new(0, 14), PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }),
+})
+new("UIStroke", { Thickness = 1, Color = C.Stroke, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = tabBar })
+
+local contentWrap = new("Frame", {
+	Position = UDim2.fromOffset(14 + SIDEBAR_W + 12, 82), Size = UDim2.new(1, -(14 + SIDEBAR_W + 12 + 14), 1, -96),
+	BackgroundColor3 = C.Panel, ZIndex = 2, Parent = main,
+}, {
+	corner(14),
+	grad(ColorSequence.new(Color3.fromRGB(22, 22, 26), Color3.fromRGB(16, 16, 19)), 90),
+})
+new("UIStroke", { Thickness = 1, Color = C.Stroke, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = contentWrap })
+local content = new("Frame", {
+	Position = UDim2.fromOffset(14, 14), Size = UDim2.new(1, -28, 1, -28),
+	BackgroundTransparency = 1, ZIndex = 2, Parent = contentWrap,
+})
+
+local tabs, current = {}, 0
+local function selectTab(idx)
+	if idx == current then return end
+	current = idx
+	for i, t in ipairs(tabs) do
+		local active = i == idx
+		tween(t.btn, 0.18, { BackgroundTransparency = active and 0 or 1, BackgroundColor3 = active and C.Card or C.Card })
+		tween(t.label, 0.18, { TextColor3 = active and C.Gold or C.Sub })
+		tween(t.underline, 0.22, { Size = active and UDim2.new(0, 2, 0.5, 0) or UDim2.new(0, 0, 0.5, 0) })
+		t.page.Visible = active
+		if active then t.spin.boost = 10 end
+	end
+	local p = tabs[idx].page; p.Position = UDim2.fromOffset(0, 12)
+	tween(p, 0.35, { Position = UDim2.new() })
+end
+local function makeTab(name, buildIcon, camCfg, layoutOrder)
+	local idx = #tabs + 1
+	local btn = new("TextButton", {
+		Size = UDim2.new(1, 0, 0, 72), BackgroundColor3 = C.Card,
+		BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+		LayoutOrder = layoutOrder or idx, Parent = tabBar,
+	}, { corner(10) })
+	local underline = new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, -5, 0.5, 0), Size = UDim2.new(0, 0, 0.5, 0), BackgroundColor3 = C.Gold, BorderSizePixel = 0, Parent = btn }, { corner(1) })
+	local _, spin = viewport3D({ AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 6), Size = UDim2.fromOffset(42, 42), Parent = btn }, buildIcon, camCfg)
+	local label = text({ AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -6), Size = UDim2.new(1, -8, 0, 14), Text = name, Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.Sub, TextXAlignment = Enum.TextXAlignment.Center, Parent = btn })
+	local page = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false, Parent = content })
+	tabs[idx] = { btn = btn, label = label, page = page, spin = spin, underline = underline }
+	btn.MouseEnter:Connect(function() spin.boost = 4; if current ~= idx then tween(btn, 0.15, { BackgroundTransparency = 0.45 }) end end)
+	btn.MouseLeave:Connect(function() if current ~= idx then tween(btn, 0.15, { BackgroundTransparency = 1 }) end end)
+	btn.MouseButton1Click:Connect(function() selectTab(idx) end)
+	return page
+end
+
+local entries = {}
+local timeLabels = {}
+local function timeAgo(t)
+	local s = math.floor(os.time() - t)
+	if s < 60 then return s .. "s ago" end
+	if s < 3600 then return math.floor(s / 60) .. "m ago" end
+	return math.floor(s / 3600) .. "h ago"
+end
+local function scrollList(parent, props)
+	local sf = new("ScrollingFrame", {
+		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0,
+		ScrollBarThickness = 4, ScrollBarImageColor3 = C.Gold, ScrollBarImageTransparency = 0.25, CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y, Parent = parent,
+	}, {
+		new("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }),
+		new("UIPadding", { PaddingRight = UDim.new(0, 6), PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 2) }),
+	})
+	for k, v in pairs(props or {}) do sf[k] = v end
+	return sf
+end
+local function copyName(un) if clip and pcall(clip, un) then toast("Copied", un, C.Green) else toast("Username", un, C.Gold) end end
+local function manualTrade(e)
+	if e.cooldownUntil and e.cooldownUntil > os.time() then
+		toast("Game cooldown", "Wait " .. (e.cooldownUntil - os.time()) .. "s", C.Gold); return
+	end
+	e.tradeStatus = nil; e.lastTradeError, e.lastTradeErrorKind = nil, nil
+	trade.clearPending(e.userId, e.username)
+	trade.enqueue(e, true)
+end
+local function stopSpam(e) e.spamming = false end
+local function startSpam(e)
+	if e.spamming then return end
+	if isBlacklisted(e.username) then toast("Blacklisted", "@" .. e.username .. " is blocked.", C.Red); return end
+	e.spamming = true
+	task.spawn(function()
+		while e.spamming and gui.Parent do
+			if isBlacklisted(e.username) then e.spamming = false; break end
+			manualTrade(e)
+			local w = 0
+			while w < SPAM_INTERVAL and e.spamming and gui.Parent do task.wait(0.5); w += 0.5 end
+		end
+	end)
+end
+
+local function blacklistEntry(e)
+	if not e or not e.username then return end
+	State.blacklist[string.lower(e.username)] = true
+	stopSpam(e)
+	for i = #entries, 1, -1 do if entries[i] == e then table.remove(entries, i); break end end
+	if e.card then pcall(function() e.card:Destroy() end) end
+	caughtPill.Text = #entries .. " caught"
+	toast("Blacklisted", "@" .. e.username .. " blocked.", C.Red)
+end
+
+local rarityTint
+do
+	local TINTS = {
+		OG = C.Gold,
+		SECRET = Color3.fromRGB(178, 142, 240),
+		MYTHIC = Color3.fromRGB(240, 110, 150),
+		LEGENDARY = Color3.fromRGB(255, 168, 64),
+		EPIC = Color3.fromRGB(150, 120, 240),
+		RARE = Color3.fromRGB(96, 170, 255),
+		UNCOMMON = Color3.fromRGB(104, 214, 150),
+		COMMON = C.SilverDark,
+		NORMAL = C.Sub,
+	}
+	rarityTint = function(r) return TINTS[string.upper(tostring(r))] or C.Sub end
+end
+
+local function entryCard(parent, e, order, animate)
+	local rarityText = e.rarity or "NORMAL"
+	local rarityColor = rarityTint(rarityText)
+	local card = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 96), BackgroundColor3 = C.Card,
+		LayoutOrder = order, Parent = parent,
+	}, { corner(12), grad(SEQ_CARD_METAL, 90) })
+	new("Frame", {
+		Size = UDim2.new(1, -24, 0, 1), Position = UDim2.fromOffset(12, 1),
+		BackgroundColor3 = C.White, BackgroundTransparency = 0.9, BorderSizePixel = 0, Parent = card,
+	})
+	local cardStroke = new("UIStroke", { Thickness = 1, Color = C.Stroke, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = card })
+	new("Frame", { Position = UDim2.fromOffset(0, 14), Size = UDim2.new(0, 3, 1, -28), BackgroundColor3 = rarityColor, BorderSizePixel = 0, Parent = card }, { corner(2) })
+	card.MouseEnter:Connect(function()
+		tween(cardStroke, 0.16, { Color = C.StrokeHi })
+		tween(card, 0.16, { BackgroundColor3 = C.CardHi })
+	end)
+	card.MouseLeave:Connect(function()
+		tween(cardStroke, 0.22, { Color = C.Stroke })
+		tween(card, 0.22, { BackgroundColor3 = C.Card })
+	end)
+
+	local av = new("ImageLabel", {
+		Position = UDim2.fromOffset(14, 20), Size = UDim2.fromOffset(52, 52),
+		BackgroundColor3 = C.Panel, Image = e.thumb or "", Parent = card,
+	}, { corner(26), stroke(C.Stroke, 1) })
+	if not e.thumb and e.userId then
+		task.spawn(function()
+			local ok, img = pcall(function() return Players:GetUserThumbnailAsync(e.userId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100) end)
+			if ok and img and av.Parent then e.thumb = img; av.Image = img end
+		end)
+	end
+	new("Frame", {
+		AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -2, 1, -2),
+		Size = UDim2.fromOffset(11, 11), BackgroundColor3 = C.Green,
+		BorderSizePixel = 0, ZIndex = 3, Parent = av,
+	}, { corner(6), stroke(C.Card, 2) })
+
+	text({
+		Text = e.display, Font = Enum.Font.GothamBold, TextSize = 15, TextColor3 = C.Text,
+		Position = UDim2.fromOffset(78, 14), Size = UDim2.new(1, -372, 0, 19),
+		TextTruncate = Enum.TextTruncate.AtEnd, Parent = card,
+	})
+	local rarityPill = new("Frame", {
+		Position = UDim2.fromOffset(78, 38), Size = UDim2.fromOffset(72, 18),
+		BackgroundColor3 = C.Panel, Parent = card,
+	}, { corner(5), stroke(rarityColor, 1, 0.45) })
+	text({
+		Text = rarityText, Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = rarityColor,
+		TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.fromScale(1, 1), Parent = rarityPill,
+	})
+	text({
+		Text = "@" .. e.username, Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = C.Sub,
+		Position = UDim2.fromOffset(158, 38), Size = UDim2.new(1, -452, 0, 18),
+		TextTruncate = Enum.TextTruncate.AtEnd, Parent = card,
+	})
+	local tl = text({
+		Text = "GLOBAL  ·  " .. timeAgo(e.time), Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = C.Sub,
+		Position = UDim2.fromOffset(78, 62), Size = UDim2.new(1, -372, 0, 18),
+		TextTruncate = Enum.TextTruncate.AtEnd, Parent = card,
+	})
+	e.statusLabel = tl
+	e.brainrotLabel = nil
+	table.insert(timeLabels, { label = tl, time = e.time, entry = e })
+
+	local modelBox = new("Frame", {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.fromOffset(70, 70), BackgroundColor3 = C.Bg, Parent = card,
+	}, { corner(10), stroke(C.Stroke, 1) })
+	brainrotView({ Size = UDim2.fromScale(1, 1), Parent = modelBox }, e.brainrot, e.mutation)
+	e.modelBox = modelBox
+
+	local BTN_W, BTN_H = 86, 25
+	local COL_X = -(14 + 70 + 12 + BTN_W)
+	local ROW_X = COL_X - BTN_W - 6
+
+	local copyBtn = gradientButton({
+		AnchorPoint = Vector2.new(0, 0), Position = UDim2.new(1, ROW_X, 0, 12),
+		Size = UDim2.fromOffset(BTN_W, BTN_H), Parent = card,
+	}, ColorSequence.new(C.Gold, Color3.fromRGB(180, 130, 30)), "COPY", 11)
+	corner(7).Parent = copyBtn; pressable(copyBtn, 1.05)
+	copyBtn.MouseButton1Click:Connect(function() copyName(e.username) end)
+	copyBtn.MouseButton2Click:Connect(function() copyTradeError(e) end)
+
+	local spamBtn, spamLabel = gradientButton({
+		AnchorPoint = Vector2.new(0, 0), Position = UDim2.new(1, COL_X, 0, 12),
+		Size = UDim2.fromOffset(BTN_W, BTN_H), Parent = card,
+	}, ColorSequence.new(Color3.fromRGB(140, 90, 220), Color3.fromRGB(70, 40, 140)), "SPAM", 11)
+	corner(7).Parent = spamBtn; pressable(spamBtn, 1.05)
+	local spamGrad
+	for _, ch in ipairs(spamBtn:GetChildren()) do if ch:IsA("UIGradient") then spamGrad = ch; break end end
+	spamBtn.MouseButton1Click:Connect(function()
+		if e.spamming then
+			stopSpam(e); spamLabel.Text = "SPAM"
+			if spamGrad then spamGrad.Color = ColorSequence.new(Color3.fromRGB(140, 90, 220), Color3.fromRGB(70, 40, 140)) end
+		else
+			startSpam(e); spamLabel.Text = "STOP"
+			if spamGrad then spamGrad.Color = ColorSequence.new(Color3.fromRGB(245, 70, 90), C.RedDark) end
+			toast("Spam started", "Every " .. SPAM_INTERVAL .. "s -> " .. e.username, C.Gold)
+		end
+	end)
+
+	local tradeBtn = gradientButton({
+		AnchorPoint = Vector2.new(0, 0), Position = UDim2.new(1, ROW_X, 0, 12 + BTN_H + 6),
+		Size = UDim2.fromOffset(BTN_W, BTN_H), Parent = card,
+	}, ColorSequence.new(Color3.fromRGB(52, 205, 115), C.GreenDark), "TRADE", 11)
+	corner(7).Parent = tradeBtn; pressable(tradeBtn, 1.05)
+	tradeBtn.MouseButton1Click:Connect(function() manualTrade(e) end)
+
+	local blackBtn = gradientButton({
+		AnchorPoint = Vector2.new(0, 0), Position = UDim2.new(1, COL_X, 0, 12 + BTN_H + 6),
+		Size = UDim2.fromOffset(BTN_W, BTN_H), Parent = card,
+	}, ColorSequence.new(Color3.fromRGB(80, 90, 100), Color3.fromRGB(32, 38, 44)), "BLACKLIST", 10)
+	corner(7).Parent = blackBtn; stroke(C.Stroke, 1).Parent = blackBtn; pressable(blackBtn, 1.05)
+	blackBtn.MouseButton1Click:Connect(function() blacklistEntry(e) end)
+
+	if animate then
+		local s = new("UIScale", { Scale = 0.85, Parent = card })
+		tween(s, 0.4, { Scale = 1 }, Enum.EasingStyle.Back)
+		cardStroke.Color = rarityColor
+		tween(cardStroke, 1.1, { Color = C.Stroke })
+	end
+	return card
+end
+
+local function emptyState(parent, title, sub, build, cfg)
+	local f = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Parent = parent })
+	viewport3D({ AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, -30), Size = UDim2.fromOffset(90, 90), Parent = f }, build, cfg)
+	text({ Text = title, Font = Enum.Font.GothamBold, TextSize = 15, TextXAlignment = Enum.TextXAlignment.Center, Position = UDim2.new(0, 0, 0.5, 22), Size = UDim2.new(1, 0, 0, 20), Parent = f })
+	text({ Text = sub, TextSize = 12, TextColor3 = C.Sub, TextXAlignment = Enum.TextXAlignment.Center, Position = UDim2.new(0, 0, 0.5, 44), Size = UDim2.new(1, 0, 0, 16), Parent = f })
+	return f
+end
+
+local feedPage = makeTab("FEED", function(m) buildPresent(m, nil, C.Red, C.Gold) end, CAM_PRESENT, 1)
+local feedTop = new("Frame", { Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1, Parent = feedPage })
+text({ Text = "LIVE FEED", Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = C.Sub, Size = UDim2.new(1, -260, 1, 0), Parent = feedTop })
+local clearFeedBtn = gradientButton({
+	AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0),
+	Size = UDim2.fromOffset(84, 30), Parent = feedTop,
+}, ColorSequence.new(Color3.fromRGB(245, 70, 90), C.RedDark), "CLEAR", 12)
+corner(8).Parent = clearFeedBtn; stroke(C.Stroke, 1).Parent = clearFeedBtn; pressable(clearFeedBtn, 1.05)
+local blacklistViewBtn = gradientButton({
+	AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -92, 0.5, 0),
+	Size = UDim2.fromOffset(140, 30), Parent = feedTop,
+}, ColorSequence.new(Color3.fromRGB(80, 90, 100), Color3.fromRGB(32, 38, 44)), "BLACKLISTED USERS", 10)
+corner(8).Parent = blacklistViewBtn; stroke(C.Stroke, 1).Parent = blacklistViewBtn; pressable(blacklistViewBtn, 1.05)
+local feedBody = new("Frame", { Position = UDim2.fromOffset(0, 40), Size = UDim2.new(1, 0, 1, -40), BackgroundTransparency = 1, Parent = feedPage })
+local feedList = scrollList(feedBody)
+local feedEmpty = emptyState(feedBody, "No detections yet", "join gg/eztp", function(m) buildTree(m) end, CAM_TREE)
+
+local blacklistPanel = new("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+	Size = UDim2.new(1, -40, 1, -40), BackgroundColor3 = C.Panel,
+	Visible = false, ZIndex = 20, Parent = feedPage,
+}, { corner(14), stroke(C.Stroke, 1) })
+local blacklistTop = new("Frame", { Size = UDim2.new(1, 0, 0, 36), BackgroundTransparency = 1, ZIndex = 21, Parent = blacklistPanel })
+text({ Text = "BLACKLISTED USERS", Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = C.Gold, Position = UDim2.fromOffset(16, 0), Size = UDim2.new(1, -120, 1, 0), ZIndex = 22, Parent = blacklistTop })
+local blacklistCloseBtn = gradientButton({
+	AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0),
+	Size = UDim2.fromOffset(72, 26), ZIndex = 22, Parent = blacklistTop,
+}, ColorSequence.new(Color3.fromRGB(52, 205, 115), C.GreenDark), "CLOSE", 11)
+corner(8).Parent = blacklistCloseBtn; pressable(blacklistCloseBtn, 1.05)
+local blacklistBody = new("Frame", { Position = UDim2.fromOffset(10, 40), Size = UDim2.new(1, -20, 1, -50), BackgroundTransparency = 1, ZIndex = 21, Parent = blacklistPanel })
+local blacklistList = scrollList(blacklistBody)
+blacklistList.ZIndex = 21
+local blacklistEmpty = text({
+	Text = "No blacklisted users.", Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = C.Sub,
+	TextXAlignment = Enum.TextXAlignment.Center, Position = UDim2.fromScale(0, 0.5),
+	Size = UDim2.new(1, 0, 0, 20), ZIndex = 21, Parent = blacklistBody,
+})
+
+local function refreshBlacklistList()
+	for _, c in ipairs(blacklistList:GetChildren()) do if c:IsA("Frame") then c:Destroy() end end
+	local count, order = 0, 0
+	for lw in pairs(State.blacklist) do
+		count += 1; order -= 1
+		local row = new("Frame", { Size = UDim2.new(1, 0, 0, 44), BackgroundColor3 = C.Card, LayoutOrder = order, ZIndex = 22, Parent = blacklistList }, { corner(10), stroke(C.Stroke, 1), grad(SEQ_CARD_METAL, 90) })
+		new("Frame", { Position = UDim2.fromOffset(0, 10), Size = UDim2.new(0, 3, 1, -20), BackgroundColor3 = C.Red, BorderSizePixel = 0, ZIndex = 23, Parent = row }, { corner(2) })
+		text({ Text = "@" .. lw, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = C.Text, Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -120, 1, 0), ZIndex = 23, Parent = row })
+		local unbanBtn = gradientButton({
+			AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0),
+			Size = UDim2.fromOffset(96, 26), ZIndex = 23, Parent = row,
+		}, ColorSequence.new(Color3.fromRGB(52, 205, 115), C.GreenDark), "UNBLACKLIST", 10)
+		corner(7).Parent = unbanBtn; pressable(unbanBtn, 1.05)
+		unbanBtn.MouseButton1Click:Connect(function()
+			State.blacklist[lw] = nil
+			toast("Unblacklisted", "@" .. lw .. " allowed.", C.Green)
+			refreshBlacklistList()
+		end)
+	end
+	blacklistEmpty.Visible = count == 0
+end
+blacklistViewBtn.MouseButton1Click:Connect(function() refreshBlacklistList(); blacklistPanel.Visible = true end)
+blacklistCloseBtn.MouseButton1Click:Connect(function() blacklistPanel.Visible = false end)
+
+local settingsPage = makeTab("SETTINGS", function(m) buildOrnament(m, nil, C.Gold) end, CAM_ORNAMENT, 4)
+local settingsList = scrollList(settingsPage)
+local settingOrder = 0
+local function settingRow(title, sub)
+	settingOrder += 1
+	local row = new("Frame", { Size = UDim2.new(1, 0, 0, 56), BackgroundColor3 = C.Card, LayoutOrder = settingOrder, Parent = settingsList }, { corner(12), grad(SEQ_CARD_METAL, 90) })
+	new("UIStroke", { Thickness = 1, Color = C.Stroke, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = row })
+	new("Frame", { Position = UDim2.fromOffset(0, 14), Size = UDim2.new(0, 3, 1, -28), BackgroundColor3 = C.Gold, BorderSizePixel = 0, Parent = row }, { corner(2) })
+	text({ Text = title, Font = Enum.Font.GothamBold, TextSize = 14, Position = UDim2.fromOffset(18, 11), Size = UDim2.new(1, -210, 0, 18), TextTruncate = Enum.TextTruncate.AtEnd, Parent = row })
+	text({ Text = sub, TextSize = 12, TextColor3 = C.Sub, Position = UDim2.fromOffset(18, 31), Size = UDim2.new(1, -210, 0, 16), TextTruncate = Enum.TextTruncate.AtEnd, Parent = row })
+	return row
+end
+local function toggleSetting(title, sub, key, changed)
+	local row = settingRow(title, sub)
+	local on = State[key]
+	local sw = new("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.fromOffset(46, 24), BackgroundColor3 = on and C.Green or C.Stroke,
+		Text = "", AutoButtonColor = false, Parent = row,
+	}, { corner(12) })
+	local knob = new("Frame", {
+		Position = on and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9),
+		Size = UDim2.fromOffset(18, 18), BackgroundColor3 = C.White, Parent = sw,
+	}, { corner(9) })
+	sw.MouseButton1Click:Connect(function()
+		on = not on; State[key] = on
+		if changed then changed(on) end
+		tween(sw, 0.2, { BackgroundColor3 = on and C.Green or C.Stroke })
+		tween(knob, 0.25, { Position = on and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9) }, Enum.EasingStyle.Back)
+	end)
+end
+
+toggleSetting("Auto trade", "Request trades automatically from new detections", "autoTrade", function(on) trade.setEnabled(on) end)
+toggleSetting("OG only", "Auto-trade confirmed OGs; skip Secret and unknown rarity", "ogOnly")
+toggleSetting("Auto spam", "auto spams trade to person on liveboard next", "autoSpam")
+toggleSetting("Accept sound", "Play a sound when a live-spawn trade opens (they accepted)", "acceptSound")
+
+local function playAcceptSound()
+	local raw = tostring(State.acceptSoundId or ""):match("^%s*(.-)%s*$")
+	if raw == "" then return end
+	local asset = raw:match("rbxassetid://") and raw or ("rbxassetid://" .. raw)
+	local snd = Instance.new("Sound")
+	snd.SoundId = asset
+	snd.Volume = math.clamp(tonumber(State.acceptVolume) or 0.5, 0, 2)
+	snd.Parent = SoundService
+	snd:Play()
+	task.delay(10, function() if snd then snd:Destroy() end end)
+	snd.Ended:Connect(function() if snd then snd:Destroy() end end)
+end
+
+local idRow = settingRow("Sound ID", "Asset id to play")
+local idBox = new("TextBox", {
+	AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0),
+	Size = UDim2.fromOffset(140, 28), BackgroundColor3 = C.Bg,
+	Text = tostring(State.acceptSoundId), TextColor3 = C.Gold,
+	Font = Enum.Font.GothamBold, TextSize = 12, ClearTextOnFocus = false,
+	TextXAlignment = Enum.TextXAlignment.Center, Parent = idRow,
+}, { corner(8), stroke(C.Stroke, 1) })
+idBox.FocusLost:Connect(function()
+	local v = idBox.Text:match("^%s*(.-)%s*$"):gsub("^rbxassetid://", "")
+	if v == "" then v = "9125402735" end
+	State.acceptSoundId = v; idBox.Text = v
+end)
+
+local volRow = settingRow("Volume", "0 (muted) to 100 (max) - sound volume for the accept ping")
+local volHolder = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(160, 28), BackgroundTransparency = 1, Parent = volRow })
+local volBar = new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(1, -46, 0, 6), BackgroundColor3 = C.Stroke, Parent = volHolder }, { corner(3) })
+local volFill = new("Frame", { Size = UDim2.fromScale(math.clamp(State.acceptVolume, 0, 1), 1), BackgroundColor3 = C.Green, Parent = volBar }, { corner(3) })
+local volKnob = new("TextButton", {
+	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(math.clamp(State.acceptVolume, 0, 1), 0, 0.5, 0),
+	Size = UDim2.fromOffset(14, 14), BackgroundColor3 = C.White, Text = "", AutoButtonColor = false, Parent = volBar,
+}, { corner(7), stroke(C.Stroke, 1) })
+local volLabel = text({ AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(40, 20), Text = tostring(math.floor(State.acceptVolume * 100)), Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = C.Gold, TextXAlignment = Enum.TextXAlignment.Right, Parent = volHolder })
+local volDragging = false
+local function setVol(v)
+	v = math.clamp(v, 0, 1)
+	State.acceptVolume = v
+	volFill.Size = UDim2.fromScale(v, 1)
+	volKnob.Position = UDim2.new(v, 0, 0.5, 0)
+	volLabel.Text = tostring(math.floor(v * 100))
+end
+volKnob.MouseButton1Down:Connect(function() volDragging = true end)
+UserInputService.InputEnded:Connect(function(i) if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then volDragging = false end end)
+UserInputService.InputChanged:Connect(function(i)
+	if not volDragging then return end
+	if i.UserInputType ~= Enum.UserInputType.MouseMovement and i.UserInputType ~= Enum.UserInputType.Touch then return end
+	local x = i.Position.X - volBar.AbsolutePosition.X
+	setVol(x / math.max(volBar.AbsoluteSize.X, 1))
+end)
+volBar.InputBegan:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+		local x = i.Position.X - volBar.AbsolutePosition.X
+		setVol(x / math.max(volBar.AbsoluteSize.X, 1)); volDragging = true
+	end
+end)
+
+local testSoundRow = settingRow("Test sound", "Preview the current sound at the current volume")
+local testSoundBtn = gradientButton({
+	AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0),
+	Size = UDim2.fromOffset(84, 28), Parent = testSoundRow,
+}, ColorSequence.new(Color3.fromRGB(52, 205, 115), C.GreenDark), "PLAY", 11)
+corner(8).Parent = testSoundBtn; stroke(C.Stroke, 1).Parent = testSoundBtn; pressable(testSoundBtn, 1.05)
+testSoundBtn.MouseButton1Click:Connect(playAcceptSound)
+
+local keyRow = settingRow("Toggle key", "Click, then press any key")
+local keyBtn = new("TextButton", {
+	AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0),
+	Size = UDim2.fromOffset(116, 30), BackgroundColor3 = C.Bg, Text = TOGGLE_KEY.Name,
+	TextColor3 = C.Gold, Font = Enum.Font.GothamBold, TextSize = 12,
+	AutoButtonColor = false, Parent = keyRow,
+}, { corner(8), stroke(C.Stroke, 1) })
+pressable(keyBtn, 1.04)
+keyBtn.MouseButton1Click:Connect(function() State.listeningKey = true; keyBtn.Text = "press a key..." end)
+
+local findPage = makeTab("FIND", buildMagnifier, CAM_MAG, 2)
+local findInput = new("TextBox", {
+	Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, -104, 0, 34),
+	BackgroundColor3 = C.Card, Text = "", PlaceholderText = "Exact Roblox username...",
+	PlaceholderColor3 = C.Sub, TextColor3 = C.Text, TextSize = 13, Font = Enum.Font.Gotham,
+	TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false, Parent = findPage,
+}, { corner(8), stroke(C.Stroke, 1), new("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) }) })
+local findSearch = gradientButton({
+	AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0),
+	Size = UDim2.fromOffset(94, 34), Parent = findPage,
+}, ColorSequence.new(Color3.fromRGB(52, 205, 115), C.GreenDark), "SEARCH", 11)
+corner(8).Parent = findSearch; pressable(findSearch, 1.04)
+local findStatus = text({ Text = "Search a username, then press TRADE.", TextSize = 11, TextColor3 = C.Sub, Position = UDim2.fromOffset(2, 42), Size = UDim2.new(1, -4, 0, 18), TextTruncate = Enum.TextTruncate.AtEnd, Parent = findPage })
+local findBody = new("Frame", { Position = UDim2.fromOffset(0, 68), Size = UDim2.new(1, 0, 1, -68), BackgroundTransparency = 1, Parent = findPage })
+local findResults = scrollList(findBody)
+local findEmpty = emptyState(findBody, "Find a player", "Enter an exact username above", buildMagnifier, CAM_MAG)
+local findAlive, findSerial = true, 0
+local findCard
+local findConnections, resultConnections = {}, {}
+local function clearFindResult()
+	for _, c in ipairs(resultConnections) do c:Disconnect() end
+	table.clear(resultConnections)
+	if findCard then findCard:Destroy(); findCard = nil end
+end
+local function showFindResult(un, uid, serial)
+	clearFindResult()
+	findEmpty.Visible = false
+	local e = { username = un, userId = uid, source = "search", preview = false }
+	local card = new("Frame", { Size = UDim2.new(1, 0, 0, 78), BackgroundColor3 = C.Card, Parent = findResults }, { corner(12), stroke(C.Stroke, 1), grad(SEQ_CARD_METAL, 90) })
+	findCard = card
+	local avatar = new("ImageLabel", { Position = UDim2.fromOffset(12, 17), Size = UDim2.fromOffset(44, 44), BackgroundColor3 = C.Panel, Image = "", Parent = card }, { corner(22), stroke(C.Stroke, 1) })
+	text({ Text = un, Font = Enum.Font.GothamBold, TextSize = 14, Position = UDim2.fromOffset(66, 10), Size = UDim2.new(1, -140, 0, 18), TextTruncate = Enum.TextTruncate.AtEnd, Parent = card })
+	text({ Text = "User ID: " .. tostring(uid), TextSize = 11, TextColor3 = C.Sub, Position = UDim2.fromOffset(66, 31), Size = UDim2.new(1, -140, 0, 14), Parent = card })
+	e.statusLabel = text({ Text = "Ready to send a trade", TextSize = 11, TextColor3 = C.Sub, Position = UDim2.fromOffset(66, 51), Size = UDim2.new(1, -140, 0, 14), TextTruncate = Enum.TextTruncate.AtEnd, Parent = card })
+	table.insert(timeLabels, { label = e.statusLabel, time = os.time(), entry = e })
+	local send = gradientButton({ AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(62, 30), Parent = card }, ColorSequence.new(Color3.fromRGB(52, 205, 115), C.GreenDark), "TRADE", 11)
+	corner(8).Parent = send; pressable(send, 1.06)
+	table.insert(resultConnections, send.MouseButton1Click:Connect(function() manualTrade(e) end))
+	task.spawn(function()
+		local ok, img = pcall(function() return Players:GetUserThumbnailAsync(uid, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100) end)
+		if ok and img and findAlive and serial == findSerial and avatar.Parent then avatar.Image = img end
+	end)
+	return e
+end
+local function searchFindUser()
+	if not findAlive or not gui.Parent then return end
+	findSerial += 1; local serial = findSerial
+	local un = findInput.Text:match("^%s*(.-)%s*$"):gsub("^@", "")
+	clearFindResult(); findEmpty.Visible = true
+	if un == "" or #un > 20 or not un:match("^[%w_]+$") then findStatus.Text, findStatus.TextColor3 = "Enter an exact username.", C.Red; return end
+	findStatus.Text, findStatus.TextColor3 = "Searching @" .. un .. "...", C.Sub
+	task.spawn(function()
+		local ok, uid, canon = pcall(function()
+			for _, p in ipairs(Players:GetPlayers()) do if string.lower(p.Name) == string.lower(un) then return p.UserId, p.Name end end
+			return Players:GetUserIdFromNameAsync(un)
+		end)
+		if not findAlive or serial ~= findSerial or not gui.Parent then return end
+		if not ok or type(uid) ~= "number" or uid <= 0 or uid % 1 ~= 0 then findStatus.Text, findStatus.TextColor3 = "Username not found.", C.Red; return end
+		if not canon then local nok, n = pcall(function() return Players:GetNameFromUserIdAsync(uid) end); if nok and type(n) == "string" and n ~= "" then canon = n end end
+		if not findAlive or serial ~= findSerial or not gui.Parent then return end
+		canon = canon or un
+		findStatus.Text, findStatus.TextColor3 = "Found @" .. canon .. ".", C.Green
+		showFindResult(canon, uid, serial)
+	end)
+end
+table.insert(findConnections, findSearch.MouseButton1Click:Connect(searchFindUser))
+table.insert(findConnections, findInput.FocusLost:Connect(function(e) if e then searchFindUser() end end))
+gui.Destroying:Connect(function()
+	findAlive, findSerial = false, findSerial + 1
+	for _, c in ipairs(findConnections) do c:Disconnect() end
+	table.clear(findConnections); clearFindResult()
+end)
+
+local discordTagGrad
+do
+	local plate = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 46), BackgroundColor3 = C.Card,
+		LayoutOrder = 50, Parent = tabBar,
+	}, { corner(10), grad(SEQ_CARD_METAL, 90) })
+	new("UIStroke", { Thickness = 1, Color = C.Stroke, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = plate })
+	text({
+		Position = UDim2.fromOffset(0, 7), Size = UDim2.new(1, 0, 0, 13), Text = "JOIN",
+		Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.Sub,
+		TextXAlignment = Enum.TextXAlignment.Center, Parent = plate,
+	})
+	local tag = text({
+		Position = UDim2.fromOffset(0, 22), Size = UDim2.new(1, 0, 0, 16), Text = "gg/eztp",
+		Font = Enum.Font.GothamBlack, TextSize = 14, TextColor3 = C.White,
+		TextXAlignment = Enum.TextXAlignment.Center, Parent = plate,
+	})
+	discordTagGrad = grad(SEQ_CHROME_GOLD, 0)
+	discordTagGrad.Parent = tag
+end
+
+selectTab(1)
+
+Feed = {}
+local feedOrder = 0
+function Feed.Add(un, uid, brainrot, mutation, options)
+	if not gui.Parent then return nil end
+	un = tostring(un or ""):match("^%s*(.-)%s*$"):gsub("^@", "")
+	if un == "" then return nil end
+	if isBlacklisted(un) then return nil end
+	local isLive = type(options) == "table" and options.source == "live"
+	if isLive and State.ogOnly then
+		local r = brainrotRarity(resolveIndex(tostring(brainrot or "Unknown")))
+		if r == "SECRET" then return nil end
+	end
+	local tid = tonumber(uid)
+	if not (tid and tid > 0 and tid % 1 == 0 and tid <= 9007199254740991) then tid = nil end
+	brainrot = resolveIndex(tostring(brainrot or "Unknown"))
+	local baseName = resolveDisplayName(brainrot)
+	local mutLabel = (type(mutation) == "string" and mutation ~= "" and string.lower(mutation) ~= "none") and mutation or nil
+	local e = {
+		username = un, userId = tid,
+		source = type(options) == "table" and options.source == "live" and "live" or "feed",
+		rarity = brainrotRarity(brainrot),
+		preview = type(options) == "table" and options.preview == true,
+		brainrot = brainrot, display = baseName, baseDisplay = baseName,
+		mutation = mutLabel, time = os.time(),
+	}
+	table.insert(entries, e)
+	feedOrder -= 1
+	e.card = entryCard(feedList, e, feedOrder, true)
+	feedEmpty.Visible = false
+	local cards = {}
+	for _, ch in ipairs(feedList:GetChildren()) do if ch:IsA("Frame") then table.insert(cards, ch) end end
+	if #cards > 50 then table.sort(cards, function(a, b) return a.LayoutOrder > b.LayoutOrder end); cards[1]:Destroy() end
+	caughtPill.Text = #entries .. " caught"
+	tween(caughtPill, 0.1, { TextColor3 = C.Gold })
+	task.delay(0.4, function() tween(caughtPill, 0.4, { TextColor3 = C.Text }) end)
+	toast(e.rarity == "OG" and "New OG!" or "New spawn!", e.username .. " got " .. e.display, C.Gold)
+	trade.enqueue(e)
+	if e.source == "live" and State.autoSpam then startSpam(e) end
+	return e
+end
+function Feed.ResolveAnimal(entry, animal, mutation)
+	if not gui.Parent or type(entry) ~= "table" then return false end
+	local i = resolveIndex(tostring(animal or "Unknown"))
+	if type(Animals[i]) ~= "table" or Animals[i].Rarity == nil then return false end
+	if entry.brainrot == i and entry.rarity ~= nil and (mutation == nil or mutation == entry.mutation) then return true end
+	local r = brainrotRarity(i)
+	if entry.source == "live" and State.ogOnly and r == "SECRET" then
+		stopSpam(entry)
+		for idx = #entries, 1, -1 do if entries[idx] == entry then table.remove(entries, idx); break end end
+		if entry.card then pcall(function() entry.card:Destroy() end) end
+		caughtPill.Text = #entries .. " caught"
+		return false
+	end
+	entry.brainrot, entry.display, entry.rarity = i, resolveDisplayName(i), r
+	if mutation ~= nil then entry.mutation = mutation end
+	if entry.brainrotLabel and entry.brainrotLabel.Parent then entry.brainrotLabel.Text = entry.display end
+	if entry.modelBox and entry.modelBox.Parent then
+		for _, c in ipairs(entry.modelBox:GetChildren()) do if c:IsA("ViewportFrame") then c:Destroy() end end
+		brainrotView({ Size = UDim2.fromScale(1, 1), Parent = entry.modelBox }, i, entry.mutation)
+	end
+	if not entry.sentAt then trade.enqueue(entry) end
+	return true
+end
+
+local addLiveClaim
+local injectedClones = {}
+
+clearFeedBtn.MouseButton1Click:Connect(function()
+	for _, ch in ipairs(feedList:GetChildren()) do if ch:IsA("Frame") then ch:Destroy() end end
+	table.clear(entries)
+	caughtPill.Text = "0 caught"
+	feedEmpty.Visible = true
+	local boardCleared = 0
+	for i = #injectedClones, 1, -1 do
+		local c = injectedClones[i]
+		if c then pcall(function() c:Destroy() end); boardCleared += 1 end
+		injectedClones[i] = nil
+	end
+	toast("Feed cleared", boardCleared > 0 and ("Cards + " .. boardCleared .. " board rows wiped.") or "All cards removed.", C.Red)
+end)
+
+local testPage = makeTab("TEST", buildFlask, CAM_FLASK, 3)
+
+local unRow = new("Frame", { Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, Parent = testPage })
+text({ Text = "Username:", Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = C.Sub, Size = UDim2.fromOffset(72, 30), Parent = unRow })
+local unBox = new("TextBox", {
+	Position = UDim2.fromOffset(80, 0), Size = UDim2.new(1, -80, 0, 30),
+	BackgroundColor3 = C.Card, Text = LP.Name, PlaceholderText = "put user here",
+	PlaceholderColor3 = C.Sub, TextColor3 = C.Text, TextSize = 13, Font = Enum.Font.GothamBold,
+	TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false, Parent = unRow,
+}, { corner(8), stroke(C.Stroke, 1), new("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) }) })
+
+local mutRow = new("Frame", { Position = UDim2.fromOffset(0, 38), Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, Parent = testPage })
+text({ Text = "Mutation:", Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = C.Sub, Size = UDim2.fromOffset(72, 30), Parent = mutRow })
+local mutBox = new("TextBox", {
+	Position = UDim2.fromOffset(80, 0), Size = UDim2.new(1, -80, 0, 30),
+	BackgroundColor3 = C.Card, Text = "", PlaceholderText = "none (or Gold, Diamond, Rainbow, ...)",
+	PlaceholderColor3 = C.Sub, TextColor3 = C.Text, TextSize = 13, Font = Enum.Font.Gotham,
+	TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false, Parent = mutRow,
+}, { corner(8), stroke(C.Stroke, 1), new("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) }) })
+
+text({ Position = UDim2.fromOffset(0, 78), Size = UDim2.new(1, -312, 0, 18), Text = "OG BRAINROT", Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = C.Sub, TextTruncate = Enum.TextTruncate.AtEnd, Parent = testPage })
+
+local spawnBtn, spawnLabel = gradientButton({
+	AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 72),
+	Size = UDim2.fromOffset(150, 30), Parent = testPage,
+}, ColorSequence.new(C.Gold, Color3.fromRGB(200, 140, 40)), "SPAWN", 13)
+corner(8).Parent = spawnBtn; stroke(C.Stroke, 1).Parent = spawnBtn; pressable(spawnBtn, 1.05)
+
+local clearBoardBtn, _ = gradientButton({
+	AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -158, 0, 72),
+	Size = UDim2.fromOffset(140, 30), Parent = testPage,
+}, ColorSequence.new(Color3.fromRGB(245, 70, 90), C.RedDark), "CLEAR LIVEBOARD", 12)
+corner(8).Parent = clearBoardBtn; stroke(C.Stroke, 1).Parent = clearBoardBtn; pressable(clearBoardBtn, 1.05)
+
+local testHint = text({ Position = UDim2.fromOffset(0, 104), Size = UDim2.new(1, 0, 0, 14), Text = "Ready — pick an OG and hit SPAWN.", TextSize = 11, TextColor3 = C.Sub, Parent = testPage })
+
+local function clearInjectedBoard()
+	local removed = 0
+	for i = #injectedClones, 1, -1 do
+		local c = injectedClones[i]
+		if c and c.Parent then pcall(function() c:Destroy() end); removed += 1 end
+		injectedClones[i] = nil
+	end
+	local pg = LP:FindFirstChild("PlayerGui")
+	if pg then
+		for _, b in ipairs(pg:GetChildren()) do
+			if b ~= gui and (b:IsA("SurfaceGui") or b.Name == "SurfaceGui") then
+				local sf = b:FindFirstChild("ScrollingFrame")
+				if sf then
+					for _, c in ipairs(sf:GetChildren()) do
+						if c:IsA("Frame") and c.Name ~= "ServerTemplate" and c.Name ~= "GlobalTemplate" and c.Visible ~= false and c:FindFirstChild("Filler") then
+							pcall(function() c:Destroy() end); removed += 1
+						end
+					end
+				end
+			end
+		end
+	end
+	return removed
+end
+clearBoardBtn.MouseButton1Click:Connect(function()
+	local n = clearInjectedBoard()
+	testHint.Text = n > 0 and ("Wiped " .. n .. " liveboard row(s).") or "No injected rows to clear."
+	testHint.TextColor3 = n > 0 and C.Green or C.Sub
+end)
+
+local gridFrame = new("Frame", { Position = UDim2.fromOffset(0, 122), Size = UDim2.new(1, 0, 1, -122), BackgroundColor3 = C.Bg, Parent = testPage }, { corner(12), stroke(C.Stroke, 1) })
+local testScroll = new("ScrollingFrame", {
+	Size = UDim2.new(1, -8, 1, -8), Position = UDim2.fromOffset(4, 4),
+	BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4,
+	ScrollBarImageColor3 = C.Gold, CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y, Parent = gridFrame,
+}, {
+	new("UIGridLayout", { CellSize = UDim2.fromOffset(100, 110), CellPadding = UDim2.fromOffset(6, 6), SortOrder = Enum.SortOrder.LayoutOrder }),
+	new("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingLeft = UDim.new(0, 2) }),
+})
+
+local selectedBrainrot = nil
+local selectedCellRef = nil
+
+local function formatSpawnedAgo(elapsed)
+	local a = math.max(0, math.floor(elapsed))
+	if a < 60 then return "Spawned " .. a .. "s ago" end
+	local m = math.floor(a / 60); local s = a % 60
+	if s > 0 then return "Spawned " .. m .. "m " .. s .. "s ago" end
+	return "Spawned " .. m .. "m ago"
+end
+
+local function injectIntoGameLiveBoard(brainrotIndex, mutation, un, uid)
+	local scrolling, template = LiveBoard.findBoardTemplates()
+	if not scrolling or not template then return nil end
+	local ok, clone = pcall(function() return template:Clone() end)
+	if not ok or not clone then return nil end
+	clone.Name = "Entry"
+	clone.Visible = true
+	local spawnedAt = os.time()
+	local spawnedLabel
+	local filler = clone:FindFirstChild("Filler")
+	if filler then
+		local title = filler:FindFirstChild("Title")
+		if title and title:IsA("TextLabel") then
+			local body
+			if SharedAnimals and SharedAnimals.ColorBrainrotName then
+				local okc, r = pcall(function() return SharedAnimals:ColorBrainrotName(resolveIndex(brainrotIndex)) end)
+				if okc and type(r) == "string" then body = r end
+			end
+			body = body or resolveDisplayName(brainrotIndex)
+			if CustomRichTextController and type(CustomRichTextController.apply) == "function" then
+				title.RichText = true
+				pcall(CustomRichTextController.apply, title, body)
+			else
+				title.RichText = true
+				title.Text = body
+			end
+		end
+		spawnedLabel = filler:FindFirstChild("Spawned")
+		if spawnedLabel and spawnedLabel:IsA("TextLabel") then spawnedLabel.Text = "Spawned 0s ago" end
+		local loc = filler:FindFirstChild("Location")
+		if loc and loc:IsA("TextLabel") then loc.RichText = true; loc.Text = "[GLOBAL]" end
+		local pb = filler:FindFirstChild("PlayerBg")
+		if pb then
+			pb.Visible = true
+			local unl = pb:FindFirstChild("Username")
+			if unl and unl:IsA("TextLabel") then unl.Visible = true; unl.Text = un; unl.TextColor3 = Color3.fromRGB(255, 255, 255) end
+			local hs = pb:FindFirstChild("Headshot")
+			if hs and hs:IsA("ImageLabel") then hs.Image = ("rbxthumb://type=AvatarHeadShot&id=%d&w=100&h=100"):format(uid) end
+		end
+		local bb = filler:FindFirstChild("BrainrotBg")
+		if bb then
+			local img = bb:FindFirstChild("Img")
+			if img then img.Visible = false end
+			for _, c in ipairs(bb:GetChildren()) do if c:IsA("ViewportFrame") then c:Destroy() end end
+			local vf = Instance.new("ViewportFrame")
+			vf.Name = "BrainrotViewport"
+			vf.BackgroundTransparency = 1
+			vf.Size = UDim2.fromScale(1, 1)
+			vf.Position = UDim2.fromScale(0.5, 0.5)
+			vf.AnchorPoint = Vector2.new(0.5, 0.5)
+			vf.Parent = bb
+			local world = Instance.new("WorldModel")
+			world.Parent = vf
+			task.spawn(function()
+				local m = makeBrainrotModel(brainrotIndex, mutation)
+				if m then
+					pcall(function() m:PivotTo(CFrame.new()) end)
+					m.Parent = world
+					playIdle(m, resolveIndex(brainrotIndex))
+					local cam = Instance.new("Camera"); cam.Parent = vf; vf.CurrentCamera = cam
+					local cf, size = m:GetBoundingBox()
+					local r = math.max(size.Magnitude / 2, 0.5)
+					local s = { cam = cam, dist = r / math.tan(math.rad(20)) * 1.05, h = cf.Position.Y + r * 0.3, look = cf.Position.Y, cx = cf.Position.X, cz = cf.Position.Z, speed = 0.45, angle = math.random() * 6, boost = 0 }
+					updateSpinner(s, 0); table.insert(spinners, s)
+				end
+			end)
+		end
+		local bar = filler:FindFirstChild("Bar")
+		if bar then local fill = bar:FindFirstChild("Fill"); if fill then fill.Size = UDim2.fromScale(1, 1) end end
+	end
+	if mutation and mutation ~= "" then clone:SetAttribute("Mutation", mutation) end
+	clone:SetAttribute("OllieInjected", true)
+	clone.LayoutOrder = -os.time()
+	clone.Parent = scrolling
+	table.insert(injectedClones, clone)
+	if spawnedLabel and spawnedLabel:IsA("TextLabel") then
+		task.spawn(function()
+			while clone.Parent and spawnedLabel.Parent and gui.Parent do
+				spawnedLabel.Text = formatSpawnedAgo(os.time() - spawnedAt)
+				task.wait(1)
+			end
+		end)
+	end
+	return clone
+end
+
+local function resolveUsernameToId(un)
+	if string.lower(un) == string.lower(LP.Name) then return LP.UserId, LP.Name end
+	for _, p in ipairs(Players:GetPlayers()) do
+		if string.lower(p.Name) == string.lower(un) then return p.UserId, p.Name end
+	end
+	local ok, id = pcall(function() return Players:GetUserIdFromNameAsync(un) end)
+	if ok and type(id) == "number" and id > 0 and id % 1 == 0 then
+		local nok, canon = pcall(function() return Players:GetNameFromUserIdAsync(id) end)
+		return id, (nok and type(canon) == "string" and canon ~= "") and canon or un
+	end
+end
+
+local firing = false
+local function fireSpawn()
+	if firing then return end
+	if not selectedBrainrot then testHint.Text = "Pick an OG brainrot first."; testHint.TextColor3 = C.Red; return end
+	local un = unBox.Text:match("^%s*(.-)%s*$"):gsub("^@", "")
+	if un == "" then testHint.Text = "Fill in a username."; testHint.TextColor3 = C.Red; return end
+	if #un > 20 or not un:match("^[%w_]+$") then testHint.Text = "Invalid username."; testHint.TextColor3 = C.Red; return end
+	local mutation = mutBox.Text:match("^%s*(.-)%s*$")
+	if mutation == "" or string.lower(mutation) == "none" then mutation = nil end
+	if mutation then
+		if not Mutations[mutation] then
+			local target
+			for k in pairs(Mutations) do if string.lower(k) == string.lower(mutation) then target = k; break end end
+			mutation = target
+		end
+	end
+	firing = true
+	testHint.Text = "Looking up @" .. un .. "..."; testHint.TextColor3 = C.Sub
+	task.spawn(function()
+		local uid, canon = resolveUsernameToId(un)
+		firing = false
+		if not uid then
+			testHint.Text = "Couldn't find @" .. un .. " on Roblox."; testHint.TextColor3 = C.Red; return
+		end
+		un = canon or un
+		local clone = injectIntoGameLiveBoard(selectedBrainrot, mutation, un, uid)
+		local e = addLiveClaim(un, uid, selectedBrainrot, mutation, clone)
+		if e and not e.sentAt then
+			e.tradeStatus = nil
+			e.lastTradeError, e.lastTradeErrorKind = nil, nil
+			e.cooldownUntil = nil
+			trade.clearPending(e.userId, e.username)
+			trade.clearCooldown(e.userId)
+			trade.enqueue(e, true)
+		end
+		local disp = resolveDisplayName(selectedBrainrot)
+		testHint.Text = "Spawned " .. disp .. " as @" .. un .. " (id " .. uid .. ")"
+		testHint.TextColor3 = C.Green
+	end)
+end
+spawnBtn.MouseButton1Click:Connect(fireSpawn)
+
+local function makeTestCell(info, order)
+	local cell = new("TextButton", {
+		BackgroundColor3 = C.Card, Text = "", AutoButtonColor = false,
+		LayoutOrder = order, Parent = testScroll,
+	}, { corner(10), stroke(C.Stroke, 1), grad(SEQ_CARD_METAL, 90) })
+	local mb = new("Frame", { Position = UDim2.fromOffset(4, 4), Size = UDim2.new(1, -8, 0, 68), BackgroundColor3 = C.Bg, Parent = cell }, { corner(7) })
+	brainrotView({ Size = UDim2.fromScale(1, 1), Parent = mb }, info.Index, nil)
+	text({ Position = UDim2.fromOffset(4, 74), Size = UDim2.new(1, -8, 0, 14), Text = info.Display, Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.Gold, TextXAlignment = Enum.TextXAlignment.Center, TextTruncate = Enum.TextTruncate.AtEnd, Parent = cell })
+	text({ Position = UDim2.fromOffset(4, 90), Size = UDim2.new(1, -8, 0, 12), Text = info.Rarity, Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.Green, TextXAlignment = Enum.TextXAlignment.Center, Parent = cell })
+	local sel = stroke(C.Gold, 1.5, 0); sel.Parent = cell; sel.Transparency = 1
+	cell.MouseEnter:Connect(function() if selectedCellRef ~= cell then tween(cell, 0.15, { BackgroundColor3 = C.CardHi }) end end)
+	cell.MouseLeave:Connect(function() if selectedCellRef ~= cell then tween(cell, 0.15, { BackgroundColor3 = C.Card }) end end)
+	cell.MouseButton1Click:Connect(function()
+		selectedBrainrot = info.Index
+		if selectedCellRef and selectedCellRef ~= cell then
+			tween(selectedCellRef, 0.15, { BackgroundColor3 = C.Card })
+			for _, s in ipairs(selectedCellRef:GetChildren()) do if s:IsA("UIStroke") and s.Color == C.Gold then s.Transparency = 1 end end
+		end
+		selectedCellRef = cell
+		tween(cell, 0.15, { BackgroundColor3 = C.StrokeHi })
+		sel.Transparency = 0
+		testHint.Text = "Selected " .. info.Display .. ". Hit SPAWN."
+		testHint.TextColor3 = C.Gold
+	end)
+end
+local function rebuildTestGrid()
+	for _, c in ipairs(testScroll:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
+	local list = getBrainrotList("OG")
+	if #list == 0 then list = getBrainrotList(nil) end
+	for i, info in ipairs(list) do makeTestCell(info, i) end
+	if #list == 0 then testHint.Text = "No brainrots in Animals catalog."; testHint.TextColor3 = C.Red end
+end
+rebuildTestGrid()
+
+local liveRows = setmetatable({}, { __mode = "k" })
+local recentLive = {}
+function addLiveClaim(un, uid, animal, mutation, row)
+	if not gui.Parent then return nil end
+	un = tostring(un or ""):match("^%s*(.-)%s*$"):gsub("^@", "")
+	local lw = string.lower(un)
+	if un == "" or lw == "unclaimed" or lw == "unknown" or lw == "none" then return nil end
+	local id = tonumber(uid)
+	local key = id and ("id:" .. tostring(id)) or ("name:" .. lw)
+	local now = os.clock()
+	for k, r in pairs(recentLive) do if now - r.at > 30 then recentLive[k] = nil end end
+	local existing = row and liveRows[row]
+	if existing and ((existing.userId and id and existing.userId ~= id) or string.lower(existing.username) ~= lw) then existing = nil end
+	if not existing then
+		local prev = recentLive[key]
+		local distinct = prev and prev.row and row and prev.row ~= row
+		if prev and not distinct and now - prev.at <= 10 then
+			local prior = prev.entry
+			if prior.brainrot == "Unknown" or not animal or animal == "Unknown" or prior.brainrot == animal then existing = prior end
+		end
+	end
+	if existing and existing.card and existing.card.Parent then
+		if id then existing.userId = id end
+		if animal and animal ~= "Unknown" then Feed.ResolveAnimal(existing, animal, mutation) end
+		if row then liveRows[row] = existing end
+		recentLive[key] = { entry = existing, at = now, row = row }
+		return existing
+	end
+	local e = Feed.Add(un, id, animal or "Unknown", mutation, { source = "live" })
+	if e then if row then liveRows[row] = e end; recentLive[key] = { entry = e, at = now, row = row } end
+	return e
+end
+LiveBoard.watchClaims(function(un, uid, animal, mutation, row) addLiveClaim(un, uid, animal, mutation, row) end)
+
+local detectionConnection, detectionEvent
+local function attachOGDetection()
+	local p = ReplicatedStorage:FindFirstChild("Packages")
+	local net = p and p:FindFirstChild("Net")
+	local r = net and net:FindFirstChild(TradeConfig.DetectionRemoteName)
+	if not r or not r:IsA("RemoteEvent") or r == detectionEvent then return end
+	if detectionConnection then detectionConnection:Disconnect() end
+	detectionEvent = r
+	detectionConnection = r.OnClientEvent:Connect(function(eventId, uid, un, brainrot, mutation, ...)
+		if not gui.Parent then return end
+		local pa, conflict = notificationAnimal(eventId, brainrot, mutation, ...)
+		local ba, bm, br
+		if not conflict then ba, bm, br = LiveBoard.resolve(un, uid) end
+		local animal = pa or ba
+		local am = type(mutation) == "string" and Mutations[mutation] ~= nil and mutation or bm
+		local e = addLiveClaim(un, uid, animal, am, br)
+		if e and not animal and not conflict then
+			task.spawn(function()
+				for _, d in ipairs({ 0.25, 0.5, 1, 2 }) do
+					task.wait(d); if not gui.Parent then return end
+					local res, rm, rr = LiveBoard.resolve(e.username, e.userId)
+					if res then addLiveClaim(e.username, e.userId, res, rm or am, rr); return end
+				end
+			end)
+		end
+	end)
+end
+local detectionAdded = ReplicatedStorage.DescendantAdded:Connect(function(i) if i.Name == TradeConfig.DetectionRemoteName then attachOGDetection() end end)
+attachOGDetection()
+gui.Destroying:Connect(function() if detectionConnection then detectionConnection:Disconnect() end; detectionAdded:Disconnect() end)
+
+local snowLayer = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 40, Parent = main })
+local flakes = {}
+for i = 1, 20 do
+	local s = math.random(2, 5)
+	local obj = new("Frame", { Size = UDim2.fromOffset(s, s), BackgroundColor3 = C.White, BackgroundTransparency = math.random(62, 88) / 100, BorderSizePixel = 0, ZIndex = 40, Parent = snowLayer }, { corner(s) })
+	flakes[i] = { obj = obj, x = math.random(), y = math.random(), speed = math.random(25, 70) / 1000, phase = math.random() * 6.28, sway = math.random(5, 15) / 10000 }
+end
+
+local cam = workspace.CurrentCamera
+local function baseScale()
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	return math.clamp(math.min(vp.X / (W + 60), vp.Y / (H + 60)), 0.45, 1)
+end
+local function setOpen(v)
+	State.open = v
+	if v then win.Visible = true; winScale.Scale = 0; tween(winScale, 0.45, { Scale = baseScale() }, Enum.EasingStyle.Back)
+	else local tw = tween(winScale, 0.25, { Scale = 0 }, Enum.EasingStyle.Back, Enum.EasingDirection.In); tw.Completed:Connect(function() if not State.open then win.Visible = false end end) end
+	orbSpin.boost = 16
+	orbLabel.Text = v and "CLOSE" or "OPEN"
+	orbLabelGrad.Color = v and ColorSequence.new(C.Green, C.GreenDark) or ColorSequence.new(C.Red, C.RedDark)
+end
+orb.MouseButton1Click:Connect(function() if not orbWasDragged() then setOpen(not State.open) end end)
+closeBtn.MouseButton1Click:Connect(function() setOpen(false) end)
+local minimized = false
+minBtn.MouseButton1Click:Connect(function() minimized = not minimized; tween(win, 0.4, { Size = UDim2.fromOffset(W, minimized and 80 or H) }) end)
+UserInputService.InputBegan:Connect(function(input, gp)
+	if State.listeningKey then
+		if input.UserInputType == Enum.UserInputType.Keyboard then
+			State.listeningKey = false
+			if input.KeyCode ~= Enum.KeyCode.Escape then TOGGLE_KEY = input.KeyCode end
+			keyBtn.Text = TOGGLE_KEY.Name
+			toast("Keybind set", "Toggle is now " .. TOGGLE_KEY.Name, C.Gold)
+		end
+		return
+	end
+	if gp then return end
+	if input.KeyCode == TOGGLE_KEY then setOpen(not State.open) end
+end)
+
+local clock = 0
+local hb = RunService.Heartbeat:Connect(function(dt)
+	clock += dt
+	for i = #spinners, 1, -1 do local s = spinners[i]; if s.cam.Parent == nil then table.remove(spinners, i) else updateSpinner(s, dt) end end
+	if State.border then borderGrad.Rotation = (borderGrad.Rotation + dt * 16) % 360 end
+	snowLayer.Visible = State.snow
+	orbRingGrad.Rotation = (orbRingGrad.Rotation + dt * 30) % 360
+	discordTagGrad.Offset = Vector2.new(math.sin(clock * 0.5) * 0.3, 0)
+	local p = (math.sin(clock * 3) + 1) / 2
+	glowOuter.BackgroundTransparency = 0.93 - p * 0.07
+	glowOuter.Size = UDim2.fromOffset(ICON + 12 + p * 4, ICON + 12 + p * 4)
+	if win.Visible and State.snow then
+		for _, f in ipairs(flakes) do
+			f.y += f.speed * dt * 2; f.x += math.sin(clock + f.phase) * f.sway
+			if f.y > 1.05 then f.y = -0.05; f.x = math.random() end
+			f.obj.Position = UDim2.fromScale(f.x, f.y)
+		end
+	end
+end)
+gui.Destroying:Connect(function() hb:Disconnect() end)
+
+task.spawn(function()
+	while gui.Parent do
+		local now = os.time()
+		for i = #timeLabels, 1, -1 do
+			local t = timeLabels[i]
+			if t.label.Parent == nil then table.remove(timeLabels, i)
+			else
+				local e = t.entry
+				if e and e.cooldownUntil and e.cooldownUntil > now and e.sentAt then t.label.Text = "Wait " .. (e.cooldownUntil - now) .. "s to resend"; t.label.TextColor3 = C.Gold
+				elseif e and e.cooldownUntil and e.cooldownUntil <= now and e.sentAt then t.label.Text = "Ready to resend"; t.label.TextColor3 = C.Green
+				elseif e and e.tradeStatus then t.label.Text = e.tradeStatus
+				else t.label.Text = timeAgo(t.time) end
+			end
+		end
+		task.wait(1)
+	end
+end)
+
+local lastAcceptSoundAt = 0
+local function hasRecentLiveSend()
+	local now = os.time()
+	for _, e in ipairs(entries) do if e.source == "live" and e.sentAt and now - e.sentAt < 60 then return true end end
+	return false
+end
+
+local function buildTradeStrip(screenGui, entry, closeBtn)
+	local anchor = Vector2.new(1, 0.5)
+	local pos = UDim2.fromScale(0.75, 0.1)
+	if closeBtn and closeBtn.Parent then
+		local absX = closeBtn.AbsolutePosition.X
+		local absY = closeBtn.AbsolutePosition.Y
+		local sz = closeBtn.AbsoluteSize
+		pos = UDim2.fromOffset(absX - 12, absY + sz.Y / 2 + 70)
+	end
+	local panel = new("Frame", {
+		AnchorPoint = anchor, Position = pos,
+		Size = UDim2.fromOffset(340, 86), BackgroundColor3 = C.Card,
+		ZIndex = 100, Parent = gui,
+	}, { corner(12), stroke(C.Stroke, 1) })
+	grad(SEQ_CARD_METAL, 90).Parent = panel
+	new("Frame", { Position = UDim2.fromOffset(0, 14), Size = UDim2.new(0, 3, 1, -28), BackgroundColor3 = C.Gold, BorderSizePixel = 0, ZIndex = 101, Parent = panel }, { corner(2) })
+
+	local modelBox = new("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.5, 0),
+		Size = UDim2.fromOffset(62, 62), BackgroundColor3 = Color3.fromRGB(8, 11, 10),
+		ZIndex = 101, Parent = panel,
+	}, { corner(10), stroke(C.Stroke, 1) })
+	brainrotView({ Size = UDim2.fromScale(1, 1), ZIndex = 102, Parent = modelBox }, entry.brainrot, entry.mutation)
+
+	local avatar = new("ImageLabel", {
+		AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 78, 0.5, 0),
+		Size = UDim2.fromOffset(50, 50), BackgroundColor3 = C.GreenDark,
+		Image = entry.thumb or "", ZIndex = 101, Parent = panel,
+	}, { corner(25), stroke(C.Stroke, 1) })
+	if not entry.thumb and entry.userId then
+		task.spawn(function()
+			local ok, img = pcall(function() return Players:GetUserThumbnailAsync(entry.userId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100) end)
+			if ok and img and avatar.Parent then entry.thumb = img; avatar.Image = img end
+		end)
+	end
+
+	text({
+		Position = UDim2.fromOffset(136, 10), Size = UDim2.new(1, -144, 0, 20),
+		Text = "@" .. entry.username, Font = Enum.Font.GothamBlack, TextSize = 15, TextColor3 = C.Gold,
+		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+		ZIndex = 101, Parent = panel,
+	})
+	text({
+		Position = UDim2.fromOffset(136, 30), Size = UDim2.new(1, -144, 0, 18),
+		Text = entry.display or "?", Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = C.White,
+		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+		ZIndex = 101, Parent = panel,
+	})
+
+	text({
+		Position = UDim2.fromOffset(136, 54), Size = UDim2.new(1, -144, 0, 24),
+		Text = "Yonni Hub  •  join gg/eztp",
+		TextColor3 = C.Sub, Font = Enum.Font.GothamBold, TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 101, Parent = panel,
+	})
+
+	return panel
+end
+
+local function isVisibleChain(obj, root)
+	while obj and obj ~= root do
+		if obj:IsA("GuiObject") and not obj.Visible then return false end
+		if obj:IsA("ScreenGui") and not obj.Enabled then return false end
+		obj = obj.Parent
+	end
+	return true
+end
+
+local function findTradeUI()
+	local pgNow = LP:FindFirstChild("PlayerGui")
+	if not pgNow then return nil, nil, nil end
+	for _, sg in ipairs(pgNow:GetChildren()) do
+		if sg:IsA("ScreenGui") and sg ~= gui and sg.Enabled then
+			local matched, uname, closeBtn = false, nil, nil
+			for _, d in ipairs(sg:GetDescendants()) do
+				if d:IsA("TextLabel") or d:IsA("TextButton") then
+					local t = tostring(d.Text or "")
+					if not matched and (t == "Trade" or t:find("Select Brainrots")) and isVisibleChain(d, pgNow) then matched = true end
+					if not uname then
+						local m = t:match("@([%w_]+)")
+						if m and isVisibleChain(d, pgNow) then uname = m end
+					end
+				end
+				if (d:IsA("TextButton") or d:IsA("ImageButton")) then
+					local nm = string.lower(d.Name)
+					local tt = d:IsA("TextButton") and string.lower(tostring(d.Text or "")) or ""
+					if tt == "x" or nm:find("close") or nm == "x" or nm:find("reject") or nm:find("cancel") or nm:find("decline") then
+						local sz = d.AbsoluteSize
+						if sz.X > 20 and sz.Y > 20 and math.abs(sz.X - sz.Y) < 30 and isVisibleChain(d, pgNow) then
+							if not closeBtn or d.AbsolutePosition.Y > closeBtn.AbsolutePosition.Y then
+								closeBtn = d
+							end
+						end
+					end
+				end
+			end
+			if matched and uname then return sg, uname, closeBtn end
+		end
+	end
+	return nil, nil, nil
+end
+
+local function findLiveEntryForUser(un)
+	local lw = string.lower(un)
+	for i = #entries, 1, -1 do
+		local e = entries[i]
+		if e.source == "live" and e.brainrot and e.brainrot ~= "Unknown" and string.lower(e.username) == lw then
+			return e
+		end
+	end
+end
+
+task.spawn(function()
+	local currentStrip, currentGui, currentUser, trackedClose = nil, nil, nil, nil
+	local lastTradeGui = nil
+	while gui.Parent do
+		local tradeGui, un, closeBtn = findTradeUI()
+		if tradeGui and tradeGui ~= lastTradeGui then
+			if State.acceptSound and hasRecentLiveSend() and os.clock() - lastAcceptSoundAt >= 3 then
+				lastAcceptSoundAt = os.clock()
+				pcall(playAcceptSound)
+			end
+		end
+		lastTradeGui = tradeGui
+		local entry
+		if tradeGui and un then entry = findLiveEntryForUser(un) end
+		if entry and tradeGui then
+			if currentGui ~= tradeGui or currentUser ~= un or not currentStrip or not currentStrip.Parent then
+				if currentStrip and currentStrip.Parent then currentStrip:Destroy() end
+				currentStrip = buildTradeStrip(tradeGui, entry, closeBtn)
+				currentGui, currentUser, trackedClose = tradeGui, un, closeBtn
+			else
+				if closeBtn and closeBtn.Parent then trackedClose = closeBtn end
+				if currentStrip and currentStrip.Parent and trackedClose and trackedClose.Parent then
+					local absX = trackedClose.AbsolutePosition.X
+					local absY = trackedClose.AbsolutePosition.Y
+					local sz = trackedClose.AbsoluteSize
+					currentStrip.Position = UDim2.fromOffset(absX - 12, absY + sz.Y / 2 + 70)
+				end
+			end
+		else
+			if currentStrip and currentStrip.Parent then currentStrip:Destroy() end
+			currentStrip, currentGui, currentUser, trackedClose = nil, nil, nil, nil
+		end
+		task.wait(0.05)
+	end
+end)
+
+local pg = LP:FindFirstChild("PlayerGui") or LP:WaitForChild("PlayerGui", 5)
+if pg then
+	pg.ChildAdded:Connect(function(child)
+		if not child:IsA("ScreenGui") then return end
+		local n = string.lower(child.Name)
+		if not (n:find("trade") or n:find("session")) then return end
+		if State.acceptSound and hasRecentLiveSend() and os.clock() - lastAcceptSoundAt >= 3 then
+			lastAcceptSoundAt = os.clock()
+			pcall(playAcceptSound)
+		end
+	end)
+end
+
+setOpen(true)
+task.delay(0.4, function() toast("Yonni Hub is live", "join gg/eztp  •  press " .. TOGGLE_KEY.Name .. " to toggle.", C.Gold) end)
