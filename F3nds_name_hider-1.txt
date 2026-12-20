@@ -1,0 +1,249 @@
+-- F3nds Name Hider
+-- Hides messages like: @YourName won the duel!
+-- Draggable UI + ON/OFF toggle
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local LP = Players.LocalPlayer
+local USER = LP.Name
+local DISPLAY = LP.DisplayName
+
+local REPLACEMENT = "Someone"
+local enabled = true
+
+local function scrub(text)
+	if not enabled then return text, false end
+	if type(text) ~= "string" or text == "" then return text, false end
+
+	local lower = string.lower(text)
+	local isWin = lower:find("won the duel", 1, true)
+		or lower:find("won the round", 1, true)
+		or lower:find("won the match", 1, true)
+		or lower:find("wins the duel", 1, true)
+
+	if not isWin then return text, false end
+
+	local out = text
+	local changed = false
+
+	local function repl(pattern)
+		local n
+		out, n = string.gsub(out, pattern, REPLACEMENT)
+		if n > 0 then changed = true end
+	end
+
+	if USER ~= "" then
+		repl("@" .. USER)
+		repl("@" .. string.lower(USER))
+		repl(USER)
+	end
+	if DISPLAY ~= "" and DISPLAY ~= USER then
+		repl("@" .. DISPLAY)
+		repl("@" .. string.lower(DISPLAY))
+		repl(DISPLAY)
+	end
+
+	return out, changed
+end
+
+local watched = setmetatable({}, { __mode = "k" })
+
+local function hook(gui)
+	if not gui or watched[gui] then return end
+	if not (gui:IsA("TextLabel") or gui:IsA("TextButton") or gui:IsA("TextBox")) then return end
+	watched[gui] = true
+
+	local function apply()
+		if not enabled then return end
+		local ok, txt = pcall(function() return gui.Text end)
+		if not ok or type(txt) ~= "string" then return end
+		local newText, changed = scrub(txt)
+		if changed then
+			pcall(function() gui.Text = newText end)
+		end
+	end
+
+	apply()
+	gui:GetPropertyChangedSignal("Text"):Connect(apply)
+end
+
+local function scan(root)
+	if not root then return end
+	for _, d in ipairs(root:GetDescendants()) do
+		hook(d)
+	end
+	root.DescendantAdded:Connect(function(d)
+		task.defer(hook, d)
+	end)
+end
+
+local pg = LP:WaitForChild("PlayerGui", 15)
+if pg then scan(pg) end
+pcall(function() scan(game:GetService("CoreGui")) end)
+pcall(function()
+	if type(gethui) == "function" then scan(gethui()) end
+end)
+
+local t = 0
+RunService.Heartbeat:Connect(function(dt)
+	if not enabled then return end
+	t += dt
+	if t < 0.1 then return end
+	t = 0
+	for gui in pairs(watched) do
+		if gui and gui.Parent then
+			local ok, txt = pcall(function() return gui.Text end)
+			if ok and type(txt) == "string" then
+				local newText, changed = scrub(txt)
+				if changed then
+					pcall(function() gui.Text = newText end)
+				end
+			end
+		end
+	end
+end)
+
+-- ========== Draggable UI ==========
+local BLUE = Color3.fromRGB(80, 160, 255)
+local BG = Color3.fromRGB(18, 18, 24)
+local CARD = Color3.fromRGB(28, 28, 36)
+
+local screen = Instance.new("ScreenGui")
+screen.Name = "F3ndsNameHider"
+screen.ResetOnSpawn = false
+screen.IgnoreGuiInset = true
+screen.DisplayOrder = 100080
+screen.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+pcall(function()
+	if type(gethui) == "function" then screen.Parent = gethui() end
+end)
+if not screen.Parent then
+	pcall(function() screen.Parent = game:GetService("CoreGui") end)
+end
+if not screen.Parent then
+	screen.Parent = LP:WaitForChild("PlayerGui")
+end
+
+local frame = Instance.new("Frame")
+frame.Name = "Main"
+frame.Size = UDim2.fromOffset(200, 72)
+frame.Position = UDim2.new(0, 14, 0.35, 0)
+frame.BackgroundColor3 = BG
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Parent = screen
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 12)
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = BLUE
+stroke.Thickness = 1.4
+stroke.Parent = frame
+
+local title = Instance.new("TextLabel")
+title.BackgroundTransparency = 1
+title.Size = UDim2.new(1, -16, 0, 22)
+title.Position = UDim2.fromOffset(10, 8)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 14
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.TextColor3 = BLUE
+title.Text = "F3nds Name Hider"
+title.Parent = frame
+
+local sub = Instance.new("TextLabel")
+sub.BackgroundTransparency = 1
+sub.Size = UDim2.new(1, -90, 0, 16)
+sub.Position = UDim2.fromOffset(10, 32)
+sub.Font = Enum.Font.Gotham
+sub.TextSize = 11
+sub.TextXAlignment = Enum.TextXAlignment.Left
+sub.TextColor3 = Color3.fromRGB(160, 160, 170)
+sub.Text = "Hide duel win name"
+sub.Parent = frame
+
+-- Toggle switch
+local toggleBg = Instance.new("TextButton")
+toggleBg.Name = "Toggle"
+toggleBg.Size = UDim2.fromOffset(52, 26)
+toggleBg.Position = UDim2.new(1, -62, 1, -34)
+toggleBg.BackgroundColor3 = Color3.fromRGB(50, 120, 70)
+toggleBg.BorderSizePixel = 0
+toggleBg.AutoButtonColor = false
+toggleBg.Text = ""
+toggleBg.Parent = frame
+Instance.new("UICorner", toggleBg).CornerRadius = UDim.new(1, 0)
+
+local knob = Instance.new("Frame")
+knob.Size = UDim2.fromOffset(20, 20)
+knob.Position = UDim2.new(1, -23, 0.5, -10)
+knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+knob.BorderSizePixel = 0
+knob.Parent = toggleBg
+Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+local stateLbl = Instance.new("TextLabel")
+stateLbl.BackgroundTransparency = 1
+stateLbl.Size = UDim2.fromOffset(40, 16)
+stateLbl.Position = UDim2.fromOffset(10, 50)
+stateLbl.Font = Enum.Font.GothamBold
+stateLbl.TextSize = 11
+stateLbl.TextXAlignment = Enum.TextXAlignment.Left
+stateLbl.TextColor3 = Color3.fromRGB(120, 220, 140)
+stateLbl.Text = "ON"
+stateLbl.Parent = frame
+
+local function refreshToggle()
+	if enabled then
+		toggleBg.BackgroundColor3 = Color3.fromRGB(50, 120, 70)
+		knob.Position = UDim2.new(1, -23, 0.5, -10)
+		stateLbl.Text = "ON"
+		stateLbl.TextColor3 = Color3.fromRGB(120, 220, 140)
+		stroke.Color = BLUE
+	else
+		toggleBg.BackgroundColor3 = Color3.fromRGB(70, 70, 80)
+		knob.Position = UDim2.new(0, 3, 0.5, -10)
+		stateLbl.Text = "OFF"
+		stateLbl.TextColor3 = Color3.fromRGB(160, 160, 170)
+		stroke.Color = Color3.fromRGB(80, 80, 90)
+	end
+end
+
+toggleBg.Activated:Connect(function()
+	enabled = not enabled
+	refreshToggle()
+end)
+
+-- Drag whole panel
+do
+	local dragging, dragStart, startPos = false, nil, nil
+	frame.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = frame.Position
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if not dragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch then
+			local d = input.Position - dragStart
+			frame.Position = UDim2.new(
+				startPos.X.Scale, startPos.X.Offset + d.X,
+				startPos.Y.Scale, startPos.Y.Offset + d.Y
+			)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+end
+
+refreshToggle()
+print("[F3nds Name Hider] loaded")
